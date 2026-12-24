@@ -2,6 +2,8 @@
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.
 
+Forked from herdr-app commit `3178841`.
+
 ## Install
 
 ### Linux and macOS
