@@ -1,7 +1,7 @@
 //! Machine-owned layout documents and this screen's private view.
 use crate::{
     layout::{Content, Kind, Node},
-    model::{Agent, Model, Recent, Space, Tab},
+    model::{Agent, Model, Recent, Space, Tab, TabGroup},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +18,20 @@ pub struct SharedSpace {
     id: String,
     name: String,
     folder: String,
+    tabs: Vec<SharedTab>,
+    /// Tab-groups; absent in documents written before groups existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<SharedTabGroup>,
+    /// Fields this build doesn't read, kept so a newer build's survive this one's write.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SharedTabGroup {
+    id: String,
+    name: String,
     tabs: Vec<SharedTab>,
     /// Fields this build doesn't read, kept so a newer build's survive this one's write.
     #[serde(flatten)]
@@ -45,6 +59,12 @@ fn empty_root() -> Node {
 pub struct View {
     active: Option<String>,
     spaces: BTreeMap<String, Option<String>>,
+    /// Per-space: the selected tab-group (None: top-level), like `spaces`.
+    #[serde(default)]
+    active_tab_groups: BTreeMap<String, Option<String>>,
+    /// Per tab-group: its selected tab, keyed by group id.
+    #[serde(default)]
+    group_active: BTreeMap<String, Option<String>>,
     tabs: BTreeMap<String, TabView>,
     recent: Vec<Recent>,
     attention: BTreeMap<String, Seen>,
@@ -92,6 +112,26 @@ fn map_node(node: &mut Node, map: &impl Fn(&str) -> String) {
     }
 }
 
+fn shared_tabs(tabs: &[Tab], map: &impl Fn(&str) -> String) -> Vec<SharedTab> {
+    tabs.iter()
+        .map(|t| {
+            let mut root = t.root.clone();
+            map_node(&mut root, map);
+            SharedTab { id: map(&t.id), name: t.name.clone(), root, rest: t.rest.clone() }
+        })
+        .collect()
+}
+
+fn shared_tabs_back(tabs: &[SharedTab], map: &impl Fn(&str) -> String) -> Vec<Tab> {
+    tabs.iter()
+        .map(|t| {
+            let mut root = t.root.clone();
+            map_node(&mut root, map);
+            Tab { id: map(&t.id), name: t.name.clone(), root, focused: None, before: vec![], zoomed: None, settled: None, rest: t.rest.clone() }
+        })
+        .collect()
+}
+
 impl Document {
     pub fn capture(model: &Model, machine: Option<&str>) -> Self {
         let map = |s: &str| local(s, machine).to_owned();
@@ -104,14 +144,11 @@ impl Document {
                     id: map(&s.id),
                     name: s.name.clone(),
                     folder: s.folder.clone(),
-                    tabs: s
-                        .tabs
+                    tabs: shared_tabs(&s.tabs, &map),
+                    groups: s
+                        .groups
                         .iter()
-                        .map(|t| {
-                            let mut root = t.root.clone();
-                            map_node(&mut root, &map);
-                            SharedTab { id: map(&t.id), name: t.name.clone(), root, rest: t.rest.clone() }
-                        })
+                        .map(|g| SharedTabGroup { id: map(&g.id), name: g.name.clone(), tabs: shared_tabs(&g.tabs, &map), rest: g.rest.clone() })
                         .collect(),
                     rest: s.rest.clone(),
                 })
@@ -130,15 +167,13 @@ impl Document {
             folder: s.folder.clone(),
             machine: machine.map(str::to_owned),
             active: None,
-            tabs: s
-                .tabs
+            tabs: shared_tabs_back(&s.tabs, &map),
+            groups: s
+                .groups
                 .iter()
-                .map(|t| {
-                    let mut root = t.root.clone();
-                    map_node(&mut root, &map);
-                    Tab { id: map(&t.id), name: t.name.clone(), root, focused: None, before: vec![], zoomed: None, settled: None, rest: t.rest.clone() }
-                })
+                .map(|g| TabGroup { id: map(&g.id), name: g.name.clone(), tabs: shared_tabs_back(&g.tabs, &map), active: None, rest: g.rest.clone() })
                 .collect(),
+            active_tab_group: None,
             rest: s.rest.clone(),
         });
         model.spaces.splice(at..at, spaces);
@@ -153,6 +188,8 @@ impl View {
             active: model.active.clone(),
             recent: model.recent.clone(),
             spaces: model.spaces.iter().map(|s| (s.id.clone(), s.active.clone())).collect(),
+            active_tab_groups: model.spaces.iter().map(|s| (s.id.clone(), s.active_tab_group.clone())).collect(),
+            group_active: model.spaces.iter().flat_map(|s| s.groups.iter().map(|g| (g.id.clone(), g.active.clone()))).collect(),
             tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), settled: t.settled })).collect(),
             attention: model.agents.iter().map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen })).collect(),
         }
@@ -166,7 +203,15 @@ impl View {
             if let Some(active) = self.spaces.get(&space.id) {
                 merged.spaces.insert(space.id.clone(), active.clone());
             }
-            for tab in &space.tabs {
+            if let Some(group) = self.active_tab_groups.get(&space.id) {
+                merged.active_tab_groups.insert(space.id.clone(), group.clone());
+            }
+            for group in &space.groups {
+                if let Some(active) = self.group_active.get(&group.id) {
+                    merged.group_active.insert(group.id.clone(), active.clone());
+                }
+            }
+            for tab in space.all_tabs() {
                 if let Some(view) = self.tabs.get(&tab.id) {
                     merged.tabs.insert(tab.id.clone(), view.clone());
                 }
@@ -197,14 +242,22 @@ impl View {
     pub fn preserve_unloaded(&mut self, saved: &Self, loaded: impl Fn(Option<&str>) -> bool) {
         let unloaded = |id: &str| !loaded(id.split_once('/').map(|(m, _)| m));
         self.spaces.extend(saved.spaces.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
+        self.active_tab_groups.extend(saved.active_tab_groups.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
+        self.group_active.extend(saved.group_active.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
         self.tabs.extend(saved.tabs.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
         self.attention.extend(saved.attention.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
     }
 
     pub fn apply(&self, model: &mut Model) {
         for s in &mut model.spaces {
-            s.active = self.spaces.get(&s.id).cloned().flatten().filter(|id| s.tab(id).is_some()).or_else(|| s.tabs.first().map(|t| t.id.clone()));
-            for t in &mut s.tabs {
+            s.active = self.spaces.get(&s.id).cloned().flatten().filter(|id| s.tabs.iter().any(|t| &t.id == id)).or_else(|| s.tabs.first().map(|t| t.id.clone()));
+            s.active_tab_group = self.active_tab_groups.get(&s.id).cloned().flatten().filter(|id| s.group(id).is_some());
+            for g in &mut s.groups {
+                g.active = self.group_active.get(&g.id).cloned().flatten().filter(|id| g.tabs.iter().any(|t| &t.id == id)).or_else(|| g.tabs.first().map(|t| t.id.clone()));
+            }
+            // Tab views apply to every container, not just the shown one.
+            let tabs: Vec<&mut Tab> = s.tabs.iter_mut().chain(s.groups.iter_mut().flat_map(|g| g.tabs.iter_mut())).collect();
+            for t in tabs {
                 if let Some(v) = self.tabs.get(&t.id) {
                     t.focused = v.focused.clone().filter(|id| t.root.find(id).is_some());
                     t.zoomed = v.zoomed.as_ref().filter(|id| t.root.panes().len() >= 2 && t.root.find(id).is_some()).cloned();
@@ -367,6 +420,78 @@ mod tests {
         doc.replace(&mut m, Some("a"));
         assert_eq!(m.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s2", "s", "a/s", "z/s"]);
     }
+    fn grouped_model() -> Model {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
+        assert!(m.add_tab_group("s", "g", "backend"));
+        assert!(m.add_tab_in("s", Tab::new("t2", "api", "p2", "t2"), Some("g")));
+        assert!(m.add_tab_in("s", Tab::new("t3", "db", "p3", "t3"), Some("g")));
+        m.select_tab("t2");
+        m
+    }
+
+    #[test]
+    fn groups_round_trip_through_a_document_with_their_selection() {
+        let m = grouped_model();
+        let doc = Document::capture(&m, None);
+        let view = View::capture(&m);
+        let mut other = Model::default();
+        doc.replace(&mut other, None);
+        assert_eq!(other.space("s").unwrap().groups.len(), 1);
+        let g = other.space("s").unwrap().group("g").unwrap();
+        assert_eq!(g.name, "backend");
+        assert_eq!(g.tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["t2", "t3"]);
+        assert_eq!(other.space("s").unwrap().tabs.len(), 1);
+        view.apply(&mut other);
+        assert_eq!(other.space("s").unwrap().active.as_deref(), Some("t"));
+        assert_eq!(other.space("s").unwrap().active_tab_group.as_deref(), Some("g"));
+        assert_eq!(other.space("s").unwrap().group("g").unwrap().active.as_deref(), Some("t2"));
+        assert_eq!(Document::capture(&other, None), doc);
+    }
+
+    #[test]
+    fn a_legacy_document_without_groups_loads_with_none_selected() {
+        let text = serde_json::json!({"spaces":[{"id":"s","name":"work","folder":"/w","tabs":[{"id":"t","name":"","root":
+            {"id":"t","type":"row","children":[{"id":"p","type":"block","content":{"terminal":"t1"}}]}}]}]});
+        let doc: Document = serde_json::from_value(text).unwrap();
+        let mut m = Model::default();
+        doc.replace(&mut m, None);
+        assert!(m.space("s").unwrap().groups.is_empty());
+        assert_eq!(m.space("s").unwrap().active_tab_group, None);
+        assert_eq!(m.active_tab().map(|t| t.id.as_str()), Some("t"));
+        assert!(!serde_json::to_string(&Document::capture(&m, None)).unwrap().contains("\"groups\":[]"), "empty groups stay out of the document");
+    }
+
+    #[test]
+    fn remote_round_trip_qualifies_group_ids_and_restores_their_view() {
+        let m = grouped_model();
+        let doc = Document::capture(&m, None);
+        let mut other = Model::default();
+        doc.replace(&mut other, Some("mac"));
+        assert_eq!(other.space("mac/s").unwrap().groups[0].id, "mac/g");
+        assert_eq!(other.tab_group("mac/g").unwrap().tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["mac/t2", "mac/t3"]);
+        assert_eq!(doc, Document::capture(&other, Some("mac")));
+        // A view saved while the qualified ids were in use restores them.
+        other.select_group("mac/g");
+        other.select_tab("mac/t2");
+        let view = View::capture(&other);
+        other.select_workspace("mac/s");
+        view.apply_machine(&mut other, Some("mac"));
+        assert_eq!(other.space("mac/s").unwrap().active_tab_group.as_deref(), Some("mac/g"));
+        assert_eq!(other.tab_group("mac/g").unwrap().active.as_deref(), Some("mac/t2"));
+    }
+
+    #[test]
+    fn unknown_group_fields_survive_a_read_and_write() {
+        let text = serde_json::json!({"spaces":[{"id":"s","name":"work","folder":"/w","tabs":[],"groups":[{"id":"g","name":"backend","color":"teal","tabs":[{"id":"t","name":"","root":
+            {"id":"t","type":"row","children":[{"id":"p","type":"block","content":{"terminal":"t1"}}]}}]}]}]});
+        let read: Document = serde_json::from_value(text.clone()).unwrap();
+        let mut m = Model::default();
+        read.replace(&mut m, None);
+        assert_eq!(m.tab_group("g").unwrap().name, "backend");
+        assert_eq!(serde_json::to_value(Document::capture(&m, None)).unwrap(), text);
+    }
+
     #[test]
     fn fresh_ids_are_not_a_per_screen_counter() {
         assert_ne!(Model::default().fresh_id("p"), Model::default().fresh_id("p"));

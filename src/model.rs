@@ -8,10 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+/// A space's id (`sp` prefix, minted by `fresh_id_on`).
+pub type SpaceId = String;
+/// A tab's id (`tb` prefix, minted by `fresh_id_on`).
+pub type TabId = String;
+/// A tab-group's id (`tg` prefix, minted by `fresh_id_on`).
+pub type TabGroupId = String;
+
 /// A named piece of work in a space: its terminals and how they're split.
 #[derive(Clone, Debug)]
 pub struct Tab {
-    pub id: String,
+    pub id: TabId,
     pub name: String,
     /// The arrangement: a row/column tree of terminal blocks. Its id is the tab's.
     pub root: Node,
@@ -30,7 +37,7 @@ pub struct Tab {
 /// A place to work, plus the folder its new terminals start in.
 #[derive(Clone, Debug)]
 pub struct Space {
-    pub id: String,
+    pub id: SpaceId,
     /// The name someone gave it; empty: named after where its first
     /// terminal is (Herdr's way, `Model::space_name`).
     pub name: String,
@@ -38,8 +45,26 @@ pub struct Space {
     /// The machine its terminals run on (`hc machine ls`); None: this one.
     pub machine: Option<String>,
     pub tabs: Vec<Tab>,
-    /// The selected tab.
-    pub active: Option<String>,
+    /// Tab-groups: non-recursive sub-workspaces holding tabs of their own.
+    pub groups: Vec<TabGroup>,
+    /// The selected tab in the top-level `tabs`; kept while a group is shown.
+    pub active: Option<TabId>,
+    /// The selected tab-group; `None`: the workspace's top-level tabs render.
+    pub active_tab_group: Option<TabGroupId>,
+    /// Fields of its document entry this build doesn't read (a newer build's),
+    /// written back as they were.
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A sub-workspace of a space: its own tabs, with the one it was on
+/// remembered while another container of the space is shown.
+#[derive(Clone, Debug)]
+pub struct TabGroup {
+    pub id: TabGroupId,
+    pub name: String,
+    pub tabs: Vec<Tab>,
+    /// The selected tab in this group.
+    pub active: Option<TabId>,
     /// Fields of its document entry this build doesn't read (a newer build's),
     /// written back as they were.
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -84,7 +109,7 @@ pub struct Agent {
 pub struct Model {
     pub spaces: Vec<Space>,
     /// The selected space.
-    pub active: Option<String>,
+    pub active: Option<SpaceId>,
     pub recent: Vec<Recent>,
     /// Each pane's live folder, for its display name.
     pub pane_folders: BTreeMap<String, String>,
@@ -152,19 +177,122 @@ impl Tab {
     }
 }
 
-impl Space {
+impl TabGroup {
     pub fn tab(&self, id: &str) -> Option<&Tab> {
         self.tabs.iter().find(|c| c.id == id)
     }
 
     /// The selected tab, else the first.
     pub fn active_tab(&self) -> Option<&Tab> {
-        self.active.as_deref().and_then(|a| self.tab(a)).or(self.tabs.first())
+        self.active.as_deref().and_then(|a| self.tab(a)).or_else(|| self.tabs.first())
+    }
+}
+
+impl Space {
+    pub fn group(&self, id: &str) -> Option<&TabGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn group_mut(&mut self, id: &str) -> Option<&mut TabGroup> {
+        self.groups.iter_mut().find(|g| g.id == id)
+    }
+
+    /// The tabs that render: the selected group's, else the top-level ones.
+    pub fn shown_tabs(&self) -> &[Tab] {
+        self.active_tab_group.as_deref().and_then(|id| self.group(id)).map(|g| &g.tabs[..]).unwrap_or(&self.tabs)
+    }
+
+    /// Every tab: top-level first, then each group's.
+    pub fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().chain(self.groups.iter().flat_map(|g| g.tabs.iter()))
+    }
+
+    pub fn tab(&self, id: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|c| c.id == id).or_else(|| self.groups.iter().flat_map(|g| g.tabs.iter()).find(|c| c.id == id))
+    }
+
+    pub fn tab_mut(&mut self, id: &str) -> Option<&mut Tab> {
+        if self.tabs.iter().any(|c| c.id == id) {
+            return self.tabs.iter_mut().find(|c| c.id == id);
+        }
+        self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()).find(|c| c.id == id)
+    }
+
+    /// The selected tab of the shown container, else its first.
+    pub fn active_tab(&self) -> Option<&Tab> {
+        match self.active_tab_group.as_deref().and_then(|id| self.group(id)) {
+            Some(g) => g.active_tab(),
+            None => self.active.as_deref().and_then(|a| self.tabs.iter().find(|c| c.id == a)).or_else(|| self.tabs.first()),
+        }
+    }
+
+    /// Which container holds a tab: `Some(None)` is top-level, `Some(Some(i))`
+    /// is group `i`; `None` is no such tab. Containers are never nested.
+    fn container_of(&self, id: &str) -> Option<Option<usize>> {
+        if self.tabs.iter().any(|c| c.id == id) {
+            return Some(None);
+        }
+        self.groups.iter().position(|g| g.tabs.iter().any(|c| c.id == id)).map(Some)
+    }
+
+    fn container_tabs(&self, container: Option<usize>) -> &[Tab] {
+        match container {
+            None => &self.tabs,
+            Some(i) => &self.groups[i].tabs,
+        }
+    }
+
+    fn container_tabs_mut(&mut self, container: Option<usize>) -> &mut Vec<Tab> {
+        match container {
+            None => &mut self.tabs,
+            Some(i) => &mut self.groups[i].tabs,
+        }
+    }
+
+    fn container_active(&self, container: Option<usize>) -> Option<&str> {
+        match container {
+            None => self.active.as_deref(),
+            Some(i) => self.groups[i].active.as_deref(),
+        }
+    }
+
+    fn set_container_active(&mut self, container: Option<usize>, active: Option<String>) {
+        match container {
+            None => self.active = active,
+            Some(i) => self.groups[i].active = active,
+        }
+    }
+
+    /// The container's active tab falls back to its first when unset or gone.
+    fn fix_container_active(&mut self, container: Option<usize>) {
+        if self.container_active(container).and_then(|a| self.container_tabs(container).iter().find(|c| c.id == a)).is_none() {
+            self.set_container_active(container, self.container_tabs(container).first().map(|c| c.id.clone()));
+        }
+    }
+
+    /// Shows the next non-empty container after `after` (0 = top-level,
+    /// `i + 1` = group `i`), wrapping; nothing when all are empty.
+    fn fallback_to_next_container(&mut self, after: usize) {
+        let count = 1 + self.groups.len();
+        for k in 1..count {
+            let next = (after + k) % count;
+            let container = if next == 0 { None } else { Some(next - 1) };
+            if !self.container_tabs(container).is_empty() {
+                self.active_tab_group = container.map(|i| self.groups[i].id.clone());
+                self.fix_container_active(container);
+                return;
+            }
+        }
+    }
+
+    fn has_tabs(&self) -> bool {
+        !self.tabs.is_empty() || self.groups.iter().any(|g| !g.tabs.is_empty())
     }
 
     fn select(&mut self, ctx: &str) {
-        if self.tab(ctx).is_some() {
-            self.active = Some(ctx.to_owned());
+        if let Some(container) = self.container_of(ctx) {
+            self.set_container_active(container, Some(ctx.to_owned()));
+            self.active_tab_group = container.map(|i| self.groups[i].id.clone());
         }
     }
 }
@@ -197,22 +325,54 @@ impl Model {
         true
     }
 
-    /// Moves a tab within its space (1 = first). Only a tab id: not `space_of`, which also
+    /// Moves a tab within its container (1 = first). Only a tab id: not `space_of`, which also
     /// finds the space of a pane or container, and those have no place in `tabs`.
     pub fn move_tab(&mut self, id: &str, index: usize) -> bool {
-        let Some((p, from)) = self.spaces.iter_mut().find_map(|p| p.tabs.iter().position(|c| c.id == id).map(|from| (p, from))) else { return false };
-        let tab = p.tabs.remove(from);
-        let to = index.saturating_sub(1).min(p.tabs.len());
-        p.tabs.insert(to, tab);
+        self.move_tab_to(id, index, None)
+    }
+
+    /// Moves a tab to `index` (1 = first) in a container: `None` keeps its own,
+    /// `Some("")` is top-level, `Some(id)` is that tab-group. The tab keeps its id;
+    /// a source container whose active tab leaves falls back within itself.
+    pub fn move_tab_to(&mut self, id: &str, index: usize, group: Option<&str>) -> bool {
+        let Some(pi) = self.spaces.iter().position(|p| p.container_of(id).is_some()) else { return false };
+        let from_container = self.spaces[pi].container_of(id).unwrap();
+        let dest = match group {
+            None => from_container,
+            Some("") => None,
+            Some(gid) => match self.spaces[pi].groups.iter().position(|g| g.id == gid) { Some(i) => Some(i), None => return false },
+        };
+        let was_active = self.spaces[pi].container_active(from_container) == Some(id);
+        let from = {
+            let tabs = self.spaces[pi].container_tabs_mut(from_container);
+            let from = tabs.iter().position(|c| c.id == id).unwrap();
+            (tabs.remove(from), from)
+        };
+        let (tab, from) = from;
+        let to = index.saturating_sub(1).min(self.spaces[pi].container_tabs(dest).len());
+        self.spaces[pi].container_tabs_mut(dest).insert(to, tab);
+        if dest == from_container {
+            return true;
+        }
+        let p = &mut self.spaces[pi];
+        if was_active {
+            let tabs = p.container_tabs(from_container);
+            p.set_container_active(from_container, tabs.get(from).or_else(|| tabs.last()).map(|c| c.id.clone()));
+        }
+        if p.container_tabs(from_container).is_empty() && p.shown_tabs().is_empty() {
+            // The shown container emptied: show the next non-empty one.
+            p.fallback_to_next_container(match from_container { None => 0, Some(i) => i + 1 });
+        }
         true
     }
 
     /// Moves a tab `by` places, skipping settled tabs as `tab.next` does, wrapping at
-    /// either end.
+    /// either end, within its own container only.
     pub fn shift_tab(&mut self, id: &str, by: i64) -> bool {
-        let Some(p) = self.spaces.iter().find(|p| p.tabs.iter().any(|c| c.id == id)) else { return false };
-        let shown: Vec<_> = p.tabs.iter().enumerate().filter(|(_, c)| c.settled.is_none() || c.id == id).map(|(i, _)| i).collect();
-        let from = shown.iter().position(|&i| p.tabs[i].id == id).unwrap();
+        let Some(p) = self.spaces.iter().find(|p| p.container_of(id).is_some()) else { return false };
+        let container = p.container_of(id).unwrap();
+        let shown: Vec<_> = p.container_tabs(container).iter().enumerate().filter(|(_, c)| c.settled.is_none() || c.id == id).map(|(i, _)| i).collect();
+        let from = shown.iter().position(|&i| p.container_tabs(container)[i].id == id).unwrap();
         let n = shown.len() as i64;
         let to = shown[(from as i64 + by.rem_euclid(n)).rem_euclid(n) as usize];
         self.move_tab(id, to + 1)
@@ -240,7 +400,7 @@ impl Model {
     }
 
     pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
-        self.spaces.iter().flat_map(|p| p.tabs.iter())
+        self.spaces.iter().flat_map(|p| p.all_tabs())
     }
 
     pub fn tab(&self, id: &str) -> Option<&Tab> {
@@ -248,12 +408,12 @@ impl Model {
     }
 
     pub fn tab_mut(&mut self, id: &str) -> Option<&mut Tab> {
-        self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.id == id)
+        self.spaces.iter_mut().find_map(|p| p.tab_mut(id))
     }
 
     /// The space holding a tab or a node inside one.
     pub fn space_of(&self, node: &str) -> Option<&Space> {
-        self.spaces.iter().find(|p| p.tabs.iter().any(|c| c.id == node || c.root.find(node).is_some()))
+        self.spaces.iter().find(|p| p.all_tabs().any(|c| c.id == node || c.root.find(node).is_some()))
     }
 
     /// The tab holding a node (pane, container).
@@ -262,7 +422,12 @@ impl Model {
     }
 
     fn tab_of_mut(&mut self, node: &str) -> Option<&mut Tab> {
-        self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.root.find(node).is_some())
+        self.spaces.iter_mut().find_map(|p| {
+            if let Some(c) = p.tabs.iter_mut().find(|c| c.root.find(node).is_some()) {
+                return Some(c);
+            }
+            p.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()).find(|c| c.root.find(node).is_some())
+        })
     }
 
     /// Adds a space at the end and selects it.
@@ -272,19 +437,20 @@ impl Model {
         if !p.name.is_empty() {
             return p.name.clone();
         }
-        let first = p.tabs.iter().flat_map(|c| c.root.terminals()).next();
+        let first = p.all_tabs().flat_map(|c| c.root.terminals()).next();
         let folder = first
             .and_then(|n| n.terminal().and_then(|a| self.folder_info.get(a)).map(|f| f.top.clone()).or_else(|| self.pane_folders.get(&n.id).cloned()))
             .unwrap_or_else(|| p.folder.clone());
         folder_name(&folder, home)
     }
 
-    /// What a tab is called: its name, else its place in its space (1, 2, ...).
+    /// What a tab is called: its name, else its place in its container (1, 2, ...).
     pub fn tab_name(p: &Space, c: &Tab) -> String {
         if !c.name.is_empty() {
             return c.name.clone();
         }
-        (p.tabs.iter().position(|x| x.id == c.id).unwrap_or(0) + 1).to_string()
+        let container = p.container_of(&c.id).unwrap_or(None);
+        (p.container_tabs(container).iter().position(|x| x.id == c.id).unwrap_or(0) + 1).to_string()
     }
 
     pub fn add_space(&mut self, id: &str, name: &str, folder: &str, ctx: Tab) {
@@ -299,32 +465,52 @@ impl Model {
     fn insert_space(&mut self, id: &str, name: &str, folder: &str, ctx: Tab, show: bool) {
         let show = show || self.active_index().is_none();
         let active = Some(ctx.id.clone());
-        self.spaces.push(Space { id: id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), machine: None, tabs: vec![ctx], active, rest: Default::default() });
+        self.spaces.push(Space { id: id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), machine: None, tabs: vec![ctx], groups: Vec::new(), active, active_tab_group: None, rest: Default::default() });
         self.recent.retain(|r| r.name != name);
         if show {
             self.active = Some(id.to_owned());
         }
     }
 
-    /// Adds a tab after the space's selected one and selects it (not the space).
+    /// Adds a tab after the selected container's selected one and selects it
+    /// (not the space). The container is the one shown in the space.
     pub fn add_tab(&mut self, space: &str, ctx: Tab) -> bool {
-        self.insert_tab(space, ctx, true)
+        self.insert_tab(space, ctx, true, None)
     }
 
-    /// Adds a tab at the end of the space, so several keep their order; its selected tab stays.
+    /// Adds a tab at the end of the shown container, so several keep their order;
+    /// its selected tab stays.
     pub fn add_tab_unselected(&mut self, space: &str, ctx: Tab) -> bool {
-        self.insert_tab(space, ctx, false)
+        self.insert_tab(space, ctx, false, None)
     }
 
-    fn insert_tab(&mut self, space: &str, ctx: Tab, select: bool) -> bool {
+    /// `add_tab` in a forced container: `None` is the shown one, `Some("")`
+    /// is top-level, `Some(id)` is that tab-group.
+    pub fn add_tab_in(&mut self, space: &str, ctx: Tab, group: Option<&str>) -> bool {
+        self.insert_tab(space, ctx, true, group)
+    }
+
+    /// `add_tab_unselected` in a forced container, as `add_tab_in`.
+    pub fn add_tab_unselected_in(&mut self, space: &str, ctx: Tab, group: Option<&str>) -> bool {
+        self.insert_tab(space, ctx, false, group)
+    }
+
+    fn insert_tab(&mut self, space: &str, ctx: Tab, select: bool, group: Option<&str>) -> bool {
         let Some(p) = self.space_mut(space) else { return false };
+        let container: Option<usize> = match group {
+            None => p.active_tab_group.as_deref().and_then(|id| p.groups.iter().position(|g| g.id == id)),
+            Some("") => None,
+            Some(gid) => match p.groups.iter().position(|g| g.id == gid) { Some(i) => Some(i), None => return false },
+        };
         if !select {
-            p.tabs.push(ctx);
+            p.container_tabs_mut(container).push(ctx);
             return true;
         }
-        let at = p.active.as_deref().and_then(|a| p.tabs.iter().position(|c| c.id == a)).map_or(p.tabs.len(), |i| i + 1);
-        p.active = Some(ctx.id.clone());
-        p.tabs.insert(at, ctx);
+        let at = p.container_active(container).and_then(|a| p.container_tabs(container).iter().position(|c| c.id == a)).map_or(p.container_tabs(container).len(), |i| i + 1);
+        let id = ctx.id.clone();
+        p.container_tabs_mut(container).insert(at, ctx);
+        p.set_container_active(container, Some(id));
+        p.active_tab_group = container.map(|i| p.groups[i].id.clone());
         true
     }
 
@@ -433,21 +619,41 @@ impl Model {
     }
 
     /// Removes a tab. Returns its terminal addresses and whether its space closed.
+    /// Emptying a container falls back to the next non-empty one in the space;
+    /// emptying the space removes it.
     pub fn remove_tab(&mut self, ctx: &str) -> (Vec<String>, bool) {
-        let Some(pi) = self.spaces.iter().position(|p| p.tab(ctx).is_some()) else { return (vec![], false) };
+        let Some(pi) = self.spaces.iter().position(|p| p.container_of(ctx).is_some()) else { return (vec![], false) };
+        let container = self.spaces[pi].container_of(ctx).unwrap();
+        let was_active = self.spaces[pi].container_active(container) == Some(ctx);
+        let was_shown = match container {
+            None => self.spaces[pi].active_tab_group.is_none(),
+            Some(i) => self.spaces[pi].active_tab_group.as_deref() == Some(self.spaces[pi].groups[i].id.as_str()),
+        };
+        let (removed, ci) = {
+            let tabs = self.spaces[pi].container_tabs_mut(container);
+            let ci = tabs.iter().position(|c| c.id == ctx).unwrap();
+            (tabs.remove(ci), ci)
+        };
         let p = &mut self.spaces[pi];
-        let ci = p.tabs.iter().position(|c| c.id == ctx).unwrap();
-        let removed = p.tabs.remove(ci);
-        if p.active.as_deref() == Some(ctx) {
+        if was_active && !p.container_tabs(container).is_empty() {
             // The tab that slides into the slot, or the last one.
-            p.active = p.tabs.get(ci).or(p.tabs.last()).map(|c| c.id.clone());
+            let tabs = p.container_tabs(container);
+            p.set_container_active(container, tabs.get(ci).or_else(|| tabs.last()).map(|c| c.id.clone()));
         }
-        let closed = p.tabs.is_empty();
-        if closed {
+        if !p.has_tabs() {
             let id = p.id.clone();
             self.remove_space(&id);
+            return (addresses(&removed.root), true);
         }
-        (addresses(&removed.root), closed)
+        if p.container_tabs(container).is_empty() {
+            if was_active {
+                p.set_container_active(container, None);
+            }
+            if was_shown {
+                p.fallback_to_next_container(match container { None => 0, Some(i) => i + 1 });
+            }
+        }
+        (addresses(&removed.root), false)
     }
 
     /// Removes a space (remembered in `recent`). Returns its terminal addresses.
@@ -461,7 +667,7 @@ impl Model {
         if was_active {
             self.active = self.spaces.get(pi).or(self.spaces.last()).map(|p| p.id.clone());
         }
-        p.tabs.iter().flat_map(|c| addresses(&c.root)).collect()
+        p.all_tabs().flat_map(|c| addresses(&c.root)).collect()
     }
 
     /// The focused pane of the selected space's selected tab.
@@ -469,13 +675,101 @@ impl Model {
         self.active_tab()?.focused_pane()
     }
 
-    /// Selects a tab and its space. Shown again, a settled tab is back.
+    /// Selects a tab and its space, and the container holding it. Shown again,
+    /// a settled tab is back.
     pub fn select_tab(&mut self, ctx: &str) -> bool {
         let Some(p) = self.spaces.iter_mut().find(|p| p.tab(ctx).is_some()) else { return false };
         p.select(ctx);
         self.active = Some(p.id.clone());
         self.unsettle(ctx);
         true
+    }
+
+    /// Selects a tab-group and its space; its active tab falls back to its first.
+    pub fn select_group(&mut self, id: &str) -> bool {
+        let Some(pi) = self.spaces.iter().position(|p| p.group(id).is_some()) else { return false };
+        let p = &mut self.spaces[pi];
+        let gi = p.groups.iter().position(|g| g.id == id).unwrap();
+        p.active_tab_group = Some(id.to_owned());
+        p.fix_container_active(Some(gi));
+        self.active = Some(p.id.clone());
+        true
+    }
+
+    /// Selects a space's top-level tabs, keeping its active tab (falling back
+    /// to the first when unset or gone).
+    pub fn select_workspace(&mut self, id: &str) -> bool {
+        let Some(p) = self.space_mut(id) else { return false };
+        p.active_tab_group = None;
+        p.fix_container_active(None);
+        self.active = Some(p.id.clone());
+        true
+    }
+
+    /// Creates an empty tab-group in a space, minting its globally unique id
+    /// from the space's machine. Returns the id.
+    pub fn new_tab_group(&mut self, space: &str, name: &str) -> Option<TabGroupId> {
+        let machine = self.space(space)?.machine.clone();
+        let id = self.fresh_id_on("tg", machine.as_deref());
+        self.add_tab_group(space, &id, name).then_some(id)
+    }
+
+    /// Adds an empty tab-group with a given id to a space.
+    pub fn add_tab_group(&mut self, space: &str, id: &str, name: &str) -> bool {
+        let Some(p) = self.space_mut(space) else { return false };
+        if p.group(id).is_some() {
+            return false;
+        }
+        p.groups.push(TabGroup { id: id.to_owned(), name: name.to_owned(), tabs: Vec::new(), active: None, rest: Default::default() });
+        true
+    }
+
+    /// A tab-group by id, across all spaces: group ids are globally unique.
+    pub fn tab_group(&self, id: &str) -> Option<&TabGroup> {
+        self.spaces.iter().flat_map(|p| p.groups.iter()).find(|g| g.id == id)
+    }
+
+    pub fn tab_group_mut(&mut self, id: &str) -> Option<&mut TabGroup> {
+        self.spaces.iter_mut().find_map(|p| p.group_mut(id))
+    }
+
+    pub fn rename_tab_group(&mut self, id: &str, name: &str) -> bool {
+        match self.tab_group_mut(id) {
+            Some(g) => {
+                g.name = name.trim().to_owned();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Moves a tab-group within its space (1 = first). Groups only, never tabs.
+    pub fn move_tab_group(&mut self, id: &str, index: usize) -> bool {
+        let Some(p) = self.spaces.iter_mut().find(|p| p.group(id).is_some()) else { return false };
+        let from = p.groups.iter().position(|g| g.id == id).unwrap();
+        let group = p.groups.remove(from);
+        let to = index.saturating_sub(1).min(p.groups.len());
+        p.groups.insert(to, group);
+        true
+    }
+
+    /// Removes a tab-group. Returns its tabs' terminal addresses and whether
+    /// its space closed; a selected group falls back to the next container.
+    pub fn remove_tab_group(&mut self, id: &str) -> (Vec<String>, bool) {
+        let Some(pi) = self.spaces.iter().position(|p| p.group(id).is_some()) else { return (vec![], false) };
+        let gi = self.spaces[pi].groups.iter().position(|g| g.id == id).unwrap();
+        let was_shown = self.spaces[pi].active_tab_group.as_deref() == Some(id);
+        let removed = self.spaces[pi].groups.remove(gi);
+        let addrs: Vec<String> = removed.tabs.iter().flat_map(|c| addresses(&c.root)).collect();
+        if !self.spaces[pi].has_tabs() {
+            let space = self.spaces[pi].id.clone();
+            self.remove_space(&space);
+            return (addrs, true);
+        }
+        if was_shown {
+            self.spaces[pi].fallback_to_next_container(gi + 1);
+        }
+        (addrs, false)
     }
 
     /// Puts a tab away. The shown one hands over to the next unsettled
@@ -485,10 +779,16 @@ impl Model {
         c.settled = Some(now);
         let Some(p) = self.spaces.iter_mut().find(|p| p.tab(ctx).is_some()) else { return true };
         if p.active_tab().is_some_and(|c| c.id == ctx) {
-            let i = p.tabs.iter().position(|c| c.id == ctx).unwrap_or(0);
-            let n = p.tabs.len();
-            if let Some(next) = (1..n).map(|k| &p.tabs[(i + k) % n]).find(|c| c.settled.is_none()) {
-                p.active = Some(next.id.clone());
+            // The shown container hands over to its next unsettled tab.
+            let container = p.active_tab_group.as_deref().and_then(|id| p.groups.iter().position(|g| g.id == id));
+            let next = {
+                let tabs = p.container_tabs(container);
+                let i = tabs.iter().position(|c| c.id == ctx).unwrap_or(0);
+                let n = tabs.len();
+                (1..n).map(|k| &tabs[(i + k) % n]).find(|c| c.settled.is_none()).map(|c| c.id.clone())
+            };
+            if let Some(next) = next {
+                p.set_container_active(container, Some(next));
             }
         }
         true
@@ -1138,6 +1438,200 @@ mod tests {
         // The last hidden pane closes: x1 is the tab's only pane, with nothing to unzoom to.
         m.remove_pane("x2");
         assert_eq!(m.tab("c1").unwrap().zoomed, None);
+    }
+
+    /// One space: top-level tabs c1, c2 (active) and group g1 with tabs
+    /// c3, c4 (active, group selected).
+    fn grouped_model() -> Model {
+        let mut m = Model::default();
+        m.add_space("s1", "api", "/src", Tab::new("c1", "", "x1", "t1"));
+        m.add_tab("s1", Tab::new("c2", "", "x2", "t2"));
+        assert!(m.add_tab_group("s1", "g1", "backend"));
+        assert!(m.add_tab_in("s1", Tab::new("c3", "", "x3", "t3"), Some("g1")));
+        assert!(m.add_tab_in("s1", Tab::new("c4", "", "x4", "t4"), Some("g1")));
+        m
+    }
+
+    fn shown_ids(m: &Model, space: &str) -> Vec<String> {
+        m.space(space).unwrap().shown_tabs().iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[test]
+    fn tab_groups_hold_their_own_tabs_and_each_container_remembers_its_active() {
+        let mut m = grouped_model();
+        let p = m.space("s1").unwrap();
+        assert_eq!(p.tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c1", "c2"]);
+        assert_eq!(p.active.as_deref(), Some("c2"), "Space.active stays the top-level tab");
+        assert_eq!(p.active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(shown_ids(&m, "s1"), ["c3", "c4"]);
+        assert_eq!(p.group("g1").unwrap().active.as_deref(), Some("c4"));
+        // Back to the workspace: its own active tab returns.
+        assert!(m.select_workspace("s1"));
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+        // And back to the group: its active tab returns too.
+        assert!(m.select_group("g1"));
+        assert_eq!(m.active.as_deref(), Some("s1"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c4"));
+    }
+
+    #[test]
+    fn selecting_a_tab_selects_the_container_that_holds_it() {
+        let mut m = grouped_model();
+        m.select_workspace("s1");
+        assert!(m.select_tab("c3"));
+        assert_eq!(m.space("s1").unwrap().active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(m.space("s1").unwrap().group("g1").unwrap().active.as_deref(), Some("c3"));
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c2"), "top-level active is untouched");
+        assert!(m.select_tab("c1"));
+        assert_eq!(m.space("s1").unwrap().active_tab_group, None);
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c1"));
+        assert!(m.focus_pane("x4"));
+        assert_eq!(m.space("s1").unwrap().active_tab_group.as_deref(), Some("g1"));
+    }
+
+    #[test]
+    fn select_group_falls_back_to_the_first_tab_when_its_active_is_missing() {
+        let mut m = grouped_model();
+        m.tab_group_mut("g1").unwrap().active = None;
+        assert!(m.select_group("g1"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c3"));
+        m.tab_group_mut("g1").unwrap().active = Some("gone".into());
+        assert!(m.select_group("g1"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c3"));
+        assert!(!m.select_group("nope"));
+        m.select_workspace("s1");
+        m.space_mut("s1").unwrap().active = Some("gone".into());
+        assert!(m.select_workspace("s1"));
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn tab_new_defaults_to_the_selected_container_and_group_forces_one() {
+        let mut m = grouped_model();
+        // Selected container is g1: a plain add lands there.
+        assert!(m.add_tab("s1", Tab::new("c5", "", "x5", "t5")));
+        assert_eq!(shown_ids(&m, "s1"), ["c3", "c4", "c5"]);
+        assert_eq!(m.space("s1").unwrap().tabs.len(), 2);
+        // "" forces top-level and shows it.
+        assert!(m.add_tab_in("s1", Tab::new("c6", "", "x6", "t6"), Some("")));
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2", "c6"]);
+        // An id forces that group; an unknown id adds nothing.
+        assert!(m.add_tab_in("s1", Tab::new("c7", "", "x7", "t7"), Some("g1")));
+        assert_eq!(shown_ids(&m, "s1"), ["c3", "c4", "c5", "c7"]);
+        assert!(!m.add_tab_in("s1", Tab::new("c8", "", "x8", "t8"), Some("nope")));
+        assert!(m.tab("c8").is_none());
+        // Unselected adds append without switching containers.
+        m.select_workspace("s1");
+        assert!(m.add_tab_unselected_in("s1", Tab::new("c9", "", "x9", "t9"), Some("g1")));
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2", "c6"]);
+        assert_eq!(m.tab_group("g1").unwrap().tabs.last().unwrap().id, "c9");
+        assert_eq!(m.tab_group("g1").unwrap().active.as_deref(), Some("c7"));
+    }
+
+    #[test]
+    fn move_tab_between_containers_keeps_its_id_and_falls_back_the_source_active() {
+        let mut m = grouped_model();
+        m.select_workspace("s1");
+        // c2 is the top-level active: moving it into g1 leaves c1 active there.
+        assert!(m.move_tab_to("c2", 1, Some("g1")));
+        assert_eq!(m.space("s1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c1"]);
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c1"));
+        assert_eq!(m.tab_group("g1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c2", "c3", "c4"]);
+        // Back to top-level, at the end; the id never changed.
+        assert!(m.move_tab_to("c2", 9, Some("")));
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.tab_group("g1").unwrap().tabs.len(), 2);
+        // Within a container, and only there.
+        assert!(m.move_tab("c4", 1));
+        assert_eq!(m.tab_group("g1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c4", "c3"]);
+        assert_eq!(m.space("s1").unwrap().tabs.len(), 2);
+        assert!(!m.move_tab_to("c1", 1, Some("c2")));
+        assert!(!m.move_tab_to("c1", 1, Some("nope")));
+    }
+
+    #[test]
+    fn lookups_find_group_tabs_and_shift_stays_in_the_container() {
+        let mut m = grouped_model();
+        assert_eq!(m.tabs().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c1", "c2", "c3", "c4"]);
+        assert_eq!(m.space_of("x4").map(|p| p.id.as_str()), Some("s1"));
+        assert_eq!(m.tab_of("x3").map(|c| c.id.as_str()), Some("c3"));
+        assert!(m.tab_mut("c3").is_some());
+        assert!(m.space_of("g1").is_none(), "a group id is not a tab or pane");
+        assert!(m.shift_tab("c3", 1));
+        assert_eq!(m.tab_group("g1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c4", "c3"]);
+        assert_eq!(m.space("s1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c1", "c2"]);
+        assert!(m.shift_tab("c3", 1));
+        assert_eq!(m.tab_group("g1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c3", "c4"]);
+    }
+
+    #[test]
+    fn tab_names_count_within_their_container() {
+        let m = grouped_model();
+        let p = m.space("s1").unwrap().clone();
+        let name = |id: &str| Model::tab_name(&p, m.tab(id).unwrap());
+        assert_eq!(name("c1"), "1");
+        assert_eq!(name("c2"), "2");
+        assert_eq!(name("c3"), "1", "a group's first tab counts from one");
+        assert_eq!(name("c4"), "2");
+    }
+
+    #[test]
+    fn removing_the_last_tab_of_a_selected_container_falls_back_to_the_next() {
+        let mut m = grouped_model();
+        // c4 is the group's active: removing c3 keeps c4, removing c4 falls to c3.
+        assert_eq!(m.remove_tab("c3"), (vec!["t3".to_owned()], false));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c4"));
+        // The group empties: the workspace's top-level tabs show again.
+        assert_eq!(m.remove_tab("c4"), (vec!["t4".to_owned()], false));
+        assert_eq!(m.space("s1").unwrap().active_tab_group, None);
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+        // Emptying top-level falls the other way: to the first group.
+        let mut m = grouped_model();
+        m.select_workspace("s1");
+        m.remove_tab("c1");
+        assert_eq!(m.remove_tab("c2"), (vec!["t2".to_owned()], false));
+        assert_eq!(m.space("s1").unwrap().active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c4"));
+        // The last tab anywhere closes the space.
+        m.remove_tab("c3");
+        assert_eq!(m.remove_tab("c4"), (vec!["t4".to_owned()], true));
+        assert!(m.space("s1").is_none());
+    }
+
+    #[test]
+    fn settling_a_group_tab_hands_over_within_the_group() {
+        let mut m = grouped_model();
+        assert!(m.settle("c4", 7));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c3"));
+        assert_eq!(m.tab_group("g1").unwrap().active.as_deref(), Some("c3"));
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c2"), "top-level active is untouched");
+        m.select_tab("c4");
+        assert_eq!(m.tab("c4").unwrap().settled, None);
+    }
+
+    #[test]
+    fn tab_group_crud_mints_global_ids_and_closing_falls_back() {
+        let mut m = grouped_model();
+        let id = m.new_tab_group("s1", "docs").unwrap();
+        assert!(id.starts_with("tg"), "{id}");
+        let other = m.new_tab_group("s1", "docs").unwrap();
+        assert_ne!(id, other, "group ids are globally unique, not per-space");
+        assert_eq!(m.tab_group(&id).unwrap().name, "docs");
+        assert!(m.rename_tab_group(&id, "guides"));
+        assert_eq!(m.tab_group(&id).unwrap().name, "guides");
+        assert!(m.move_tab_group(&id, 1));
+        assert_eq!(m.space("s1").unwrap().groups.first().unwrap().id, id);
+        // Closing the selected group keeps its terminals' addresses and falls
+        // back to the workspace.
+        m.select_group("g1");
+        assert_eq!(m.remove_tab_group("g1").0, ["t3".to_owned(), "t4".to_owned()]);
+        assert!(m.tab_group("g1").is_none());
+        assert_eq!(m.space("s1").unwrap().active_tab_group, None);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+        assert!(!m.rename_tab_group("g1", "x"));
+        assert!(!m.move_tab_group("g1", 1));
     }
 
     #[test]

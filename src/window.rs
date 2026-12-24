@@ -3722,7 +3722,7 @@ impl AppWindow {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to close") };
                 let Some(p) = self.model.space_of(&id) else { return self.fail(format!("no tab {id:?}")) };
                 // The last tab takes its space with it: ask like closing the space.
-                if p.tabs.len() == 1 {
+                if p.tabs.iter().chain(p.groups.iter().flat_map(|g| g.tabs.iter())).count() == 1 {
                     let mut args = json!({ "id": p.id });
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
                     return self.dispatch("space.close", &args, person, window, cx);
@@ -3766,7 +3766,7 @@ impl AppWindow {
                 // By position among the tabs the lists show (settled ones are put away).
                 let id = Self::owned(a, "id").or_else(|| {
                     let i = a.get("index").and_then(Value::as_u64)? as usize;
-                    self.model.active_space()?.tabs.iter().filter(|c| c.settled.is_none()).nth(i.checked_sub(1)?).map(|c| c.id.clone())
+                    self.model.active_space()?.shown_tabs().iter().filter(|c| c.settled.is_none()).nth(i.checked_sub(1)?).map(|c| c.id.clone())
                 });
                 if !id.is_some_and(|id| self.model.select_tab(&id)) {
                     return self.fail("no such tab");
@@ -3774,11 +3774,11 @@ impl AppWindow {
             }
             "tab.next" | "tab.prev" => {
                 if let Some(p) = self.model.active_space()
-                    && let Some(i) = active_ctx.as_ref().and_then(|c| p.tabs.iter().position(|x| x.id == *c))
+                    && let Some(i) = active_ctx.as_ref().and_then(|c| p.shown_tabs().iter().position(|x| x.id == *c))
                 {
-                    let n = p.tabs.len();
+                    let n = p.shown_tabs().len();
                     let step = |k: usize| if name == "tab.next" { (i + k) % n } else { (i + n * k - k) % n };
-                    if let Some(id) = (1..n).map(|k| &p.tabs[step(k)]).find(|c| c.settled.is_none()).map(|c| c.id.clone()) {
+                    if let Some(id) = (1..n).map(|k| &p.shown_tabs()[step(k)]).find(|c| c.settled.is_none()).map(|c| c.id.clone()) {
                         self.model.select_tab(&id);
                     }
                 }
