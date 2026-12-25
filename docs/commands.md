@@ -58,6 +58,22 @@ Move a space to a position (1 = first).
 | `id` | yes |
 | `index` | yes |
 
+## `space.attach`
+
+Host a space this window doesn't show yet, from a loaded document, and show it: its terminals keep running. The id is the space's, as the add-workspace list spells it.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `space.detach`
+
+Stop showing a space in this window: it leaves the lists and its terminals keep running (unlike space.close); space.attach brings it back.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
 ## `tab.new`
 
 Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). `group` chooses the container: "" the space's top level, a tab-group id that group; default the shown container. It is shown at once; focus false adds it last in its container and keeps the shown space and the target space's selected tab. With no space open, a person's new tab starts a space (as space.new).

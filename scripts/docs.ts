@@ -106,7 +106,7 @@ async function run(binary: string, arg: string): Promise<string> {
 }
 
 async function main() {
-  const [mode, binary = `target/debug/herdr-app${process.platform === "win32" ? ".exe" : ""}`] = process.argv.slice(2);
+  const [mode, binary = `target/debug/herdr-custom${process.platform === "win32" ? ".exe" : ""}`] = process.argv.slice(2);
   if (mode !== "generate" && mode !== "check") throw new Error("usage: bun scripts/docs.ts <generate|check> [binary]");
   const ref = { help: await run(binary, "--help"), commands: JSON.parse(await run(binary, "commands")) as Command[] };
   const pages = { "docs/commands.md": commandPage(ref.commands) };
