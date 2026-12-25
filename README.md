@@ -110,16 +110,16 @@ Mods are trusted code, not sandboxed extensions. Read [security and privacy](doc
 ## For agents
 
 ```sh
-herdr-app --skill
+herdr-custom --skill
 ```
 
 This prints the agent guide for driving the window. The herdr-core skill points agents here.
 Use herdr-core for running and coordinating programs; use the app to change what you see.
 
 ```sh
-herdr-app ls
-herdr-app status
-herdr-app commands
+herdr-custom ls
+herdr-custom status
+herdr-custom commands
 ```
 
 The first two inspect the open window. The command list also works without one.
