@@ -533,6 +533,11 @@ pub struct AppWindow {
     divider_hover_epoch: u64,
     divider_window_hovered: bool,
     model: Model,
+    /// Which spaces this window hosts; the rest stay in their machine's
+    /// document, out of the model (and out of this window).
+    hosted: crate::mirror::Hosted,
+    /// This window's id (`place.rs`): its files live under `windows/<id>/`.
+    window_id: String,
     /// Terminal views by block id (panes and chrome terminal blocks).
     terms: HashMap<String, Term>,
     /// Mod copies by slot (block id, `<stack>#header`, or `overlay:<id>`).
@@ -600,6 +605,8 @@ pub struct AppWindow {
     /// Each machine owns a document; the empty key is this core.
     documents: std::collections::BTreeMap<String, crate::mirror_sync::Slot>,
     initial_view: Option<crate::mirror::View>,
+    /// `hosted.json` as last written (an identical write is skipped).
+    written_hosted: String,
     pointer: Point<Pixels>,
     /// Where a press on a `window_drag` node started, until it moves the window.
     drag_from: Option<Point<Pixels>>,
@@ -652,6 +659,14 @@ impl AppWindow {
         }
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let window_id = crate::place::window_id();
+        let _ = std::fs::create_dir_all(file(&format!("windows/{window_id}")));
+        let hosted = std::fs::read_to_string(file(&format!("windows/{window_id}/hosted.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // This window's view; the legacy global view.json until it has one.
+        let initial_view = std::fs::read_to_string(file(&format!("windows/{window_id}/view.json")))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| std::fs::read_to_string(file("view.json")).ok().and_then(|s| serde_json::from_str(&s).ok()));
         let mut w = AppWindow {
             core,
             runtime,
@@ -677,6 +692,8 @@ impl AppWindow {
             divider_hover_epoch: 0,
             divider_window_hovered: true,
             model: Model::default(),
+            hosted,
+            window_id,
             terms: HashMap::new(),
             copies: HashMap::new(),
             overlays: Vec::new(),
@@ -727,7 +744,8 @@ impl AppWindow {
                 local.connection(true, None, None);
                 [(String::new(), local)].into()
             },
-            initial_view: std::fs::read_to_string(file("view.json")).ok().and_then(|s| serde_json::from_str(&s).ok()),
+            initial_view,
+            written_hosted: String::new(),
             pointer: Point::default(),
             drag_from: None,
             titlebar_applied: None,
@@ -1433,6 +1451,7 @@ impl AppWindow {
         }
         self.save_layout();
         self.save_view();
+        self.save_hosted();
     }
 
     fn save_layout(&mut self) {
@@ -1460,8 +1479,22 @@ impl AppWindow {
             view.preserve_unloaded(saved, |machine| self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.document.is_some()));
         }
         let view = serde_json::to_string_pretty(&view).unwrap_or_default() + "\n";
-        if self.documents.values().any(|s| s.document.is_some()) && view != self.written_view && write_atomic(&file("view.json"), &view) {
+        if self.documents.values().any(|s| s.document.is_some()) && view != self.written_view && write_atomic(&self.view_path(), &view) {
             self.written_view = view;
+        }
+    }
+
+    /// This window's private view: `windows/<id>/view.json`.
+    fn view_path(&self) -> PathBuf {
+        file(&format!("windows/{}/view.json", self.window_id))
+    }
+
+    /// Which spaces this window hosts: `windows/<id>/hosted.json`, written
+    /// when it changed.
+    fn save_hosted(&mut self) {
+        let hosted = serde_json::to_string(&self.hosted).unwrap_or_default();
+        if hosted != self.written_hosted && write_atomic(&file(&format!("windows/{}/hosted.json", self.window_id)), &hosted) {
+            self.written_hosted = hosted;
         }
     }
 
@@ -2231,6 +2264,18 @@ impl AppWindow {
                 model::space_json(m, p, i, branch.as_deref(), &home)
             })
             .collect();
+        // Spaces in loaded documents this window doesn't host: what the side
+        // panel's "add workspace" list offers.
+        let mut available = Vec::new();
+        for (machine, slot) in &self.documents {
+            let Some(doc) = slot.document.as_ref() else { continue };
+            let on = (!machine.is_empty()).then_some(machine.as_str());
+            for brief in doc.briefs(on) {
+                if !self.hosted.hosts(&brief.id) {
+                    available.push(json!({ "id": brief.id, "name": brief.name, "folder": brief.folder, "machine": on }));
+                }
+            }
+        }
         // A window's terminal with the keyboard first, then a layout terminal block.
         let block = overlay_terminal_block(&self.overlays, self.window_terminal.as_deref())
             .or_else(|| terminal_block(self.shown_chrome(), self.focused_pane.as_deref()));
@@ -2294,6 +2339,7 @@ impl AppWindow {
         })).collect();
         let mut changed = mods::publish_machines(Value::Array(machines));
         changed |= mods::publish_spaces(Value::Array(spaces));
+        changed |= mods::publish_available_spaces(Value::Array(available));
         changed |= mods::publish_agents(Value::Array(agents));
         changed |= mods::publish_panes(Value::Array(panes));
         changed |= mods::publish_focused(focused.unwrap_or(Value::Null));
@@ -2364,7 +2410,7 @@ impl AppWindow {
         for (machine, slot) in &mut self.documents {
             slot.dirty |= refresh;
             if !slot.ready() { continue; }
-            let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
+            let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()), &self.hosted, slot.document.as_ref());
             let write = (self.drag.is_none() && slot.available && slot.document.as_ref() != Some(&doc)).then_some(doc);
             if write.is_none() && slot.available && !slot.dirty { continue; }
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2422,7 +2468,7 @@ impl AppWindow {
                 }
             }
             let slot = &self.documents[&machine];
-            let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
+            let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()), &self.hosted, slot.document.as_ref());
             if slot.document.as_ref() == Some(&doc) { continue; }
             if !slot.available {
                 tracing::error!("layout on {machine:?} could not save before quit: {}", slot.error.as_deref().unwrap_or("machine unavailable"));
@@ -2451,14 +2497,14 @@ impl AppWindow {
             let (document, version, replace, conflict) = match result {
                 Outcome::Read(d, v) => {
                     let replace = !slot.available || slot.version != v || slot.document.is_none();
-                    let projection = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
+                    let projection = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()), &self.hosted, slot.document.as_ref());
                     let unsent = slot.document.as_ref().is_some_and(|old| old != &projection);
                     let conflict = replace && unsent && projection != d;
                     (d, v, replace, conflict)
                 }
                 Outcome::Written(d, v) => (d, v, false, false),
                 Outcome::Conflict(d, v) => {
-                    let projection = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
+                    let projection = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()), &self.hosted, slot.document.as_ref());
                     let conflict = projection != d;
                     (d, v, true, conflict)
                 }
@@ -2487,7 +2533,7 @@ impl AppWindow {
             slot.document = Some(document.clone());
             if replace {
                 let on = (!machine.is_empty()).then_some(machine.as_str());
-                document.replace(&mut self.model, on);
+                document.replace(&mut self.model, on, &self.hosted);
                 if first && let Some(view) = &self.initial_view { view.apply_machine(&mut self.model, on); }
                 changed = true;
             }
@@ -2946,6 +2992,38 @@ impl AppWindow {
         }
     }
 
+    /// The machine's document that holds `id` (qualified or local as given),
+    /// and the space's id as the model spells it.
+    fn documented_space(&self, id: &str) -> Option<(String, String)> {
+        self.documents.iter().find_map(|(machine, slot)| {
+            let on = (!machine.is_empty()).then_some(machine.as_str());
+            let doc = slot.document.as_ref()?;
+            doc.holds(on, id).then(|| {
+                let qualified = id.split_once('/').is_some_and(|(m, _)| Some(m) == on).then(|| id.to_owned()).unwrap_or_else(|| crate::mirror::qualify(id, on));
+                (machine.clone(), qualified)
+            })
+        })
+    }
+
+    /// Whether a loaded document holds `node` (a space, tab, group or pane id)
+    /// that this window doesn't host: the id exists, just not here.
+    fn in_a_document_not_hosted(&self, node: &str) -> bool {
+        self.documents.iter().any(|(machine, slot)| {
+            let on = (!machine.is_empty()).then_some(machine.as_str());
+            slot.document.as_ref().is_some_and(|d| d.holds(on, node))
+        })
+    }
+
+    /// Re-materializes one machine's loaded document under the current
+    /// `hosted` (no core round-trip): spaces joining or leaving the hosted set
+    /// enter or leave the model; the rest of the document stays in its slot.
+    fn reapply_document(&mut self, machine: &str) {
+        if let Some(doc) = self.documents.get(machine).and_then(|s| s.document.as_ref()) {
+            let on = (!machine.is_empty()).then_some(machine);
+            doc.replace(&mut self.model, on, &self.hosted);
+        }
+    }
+
     fn machine_of(&self, space: &str) -> Option<String> {
         self.model.space(space).and_then(|p| p.machine.clone())
     }
@@ -3058,6 +3136,11 @@ impl AppWindow {
                 if let Some(new_space) = self.model.space_mut(&space) {
                     new_space.machine = machine;
                 }
+                // space.new always hosts the space it makes.
+                if let crate::mirror::Hosted::Only(ids) = &mut self.hosted {
+                    ids.insert(space.clone());
+                }
+                self.save_hosted();
                 json!({ "space": space, "tab": tab, "terminal": address })
             }
             LaunchTarget::Tab { name, group } => {
@@ -3577,6 +3660,16 @@ impl AppWindow {
         if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "tab-group.new" | "tab-group.close" | "tab-group.rename" | "tab-group.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id)).or_else(|| self.model.space_of_group(id))).or_else(|| self.model.active_space());
+            // An id this window doesn't host, but a loaded document does: it
+            // exists, just not here.
+            if let Some(node) = node
+                && self.model.space(node).is_none()
+                && self.model.space_of(node).is_none()
+                && self.model.space_of_group(node).is_none()
+                && self.in_a_document_not_hosted(node)
+            {
+                return json!({ "error": format!("{node:?} is not in this window: space.attach hosts it here") });
+            }
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
@@ -3734,13 +3827,16 @@ impl AppWindow {
                     let i = a.get("index").and_then(Value::as_u64)? as usize;
                     self.model.spaces.get(i.checked_sub(1)?).map(|p| p.id.clone())
                 });
-                match id.filter(|id| self.model.space(id).is_some()) {
+                match id {
                     // Showing a space shows its top-level tabs: a group it had
                     // selected stays remembered until chosen again.
-                    Some(id) => {
-                        self.model.select_workspace(&id);
+                    Some(ref id) if self.model.space(id).is_some() => {
+                        self.model.select_workspace(id);
                     }
-                    None => return self.fail("no such space"),
+                    Some(id) if self.in_a_document_not_hosted(&id) => {
+                        return self.fail(format!("{id:?} is not in this window: space.attach hosts it here"));
+                    }
+                    _ => return self.fail("no such space"),
                 }
             }
             "space.next" | "space.prev" => {
@@ -3749,6 +3845,37 @@ impl AppWindow {
                     let j = if name == "space.next" { (i + 1) % n } else { (i + n - 1) % n };
                     self.model.active = Some(self.model.spaces[j].id.clone());
                 }
+            }
+            "space.attach" => {
+                let Some(id) = Self::owned(a, "id") else { return self.fail("space.attach needs id") };
+                if self.model.space(&id).is_some() {
+                    // Hosted already: attaching shows it.
+                    self.model.select_workspace(&id);
+                    return;
+                }
+                let Some((machine, qualified)) = self.documented_space(&id) else {
+                    return self.fail(format!("no space {id:?}: this window's documents don't have it"));
+                };
+                if let crate::mirror::Hosted::Only(ids) = &mut self.hosted {
+                    ids.insert(qualified.clone());
+                }
+                self.reapply_document(&machine);
+                self.model.select_workspace(&qualified);
+                self.save_hosted();
+            }
+            "space.detach" => {
+                let Some(id) = Self::owned(a, "id") else { return self.fail("space.detach needs id") };
+                let Some(p) = self.model.space(&id) else { return self.fail(format!("no space {id:?}")) };
+                let (machine, qualified) = (p.machine.clone().unwrap_or_default(), p.id.clone());
+                // Stop hosting; the space's terminals keep running (unlike space.close).
+                let keep: BTreeSet<String> = self.model.spaces.iter().map(|s| s.id.clone()).filter(|s| *s != qualified).collect();
+                self.hosted = match std::mem::take(&mut self.hosted) {
+                    // All narrows to what is hosted now, minus the one leaving.
+                    crate::mirror::Hosted::All => crate::mirror::Hosted::Only(keep),
+                    crate::mirror::Hosted::Only(mut ids) => { ids.remove(&qualified); crate::mirror::Hosted::Only(ids) }
+                };
+                self.reapply_document(&machine);
+                self.save_hosted();
             }
             // ---- tabs
             "tab.new" => {
@@ -9100,6 +9227,101 @@ export default class extends View {
         in_own_process("tab_new_without_focus");
     }
 
+    #[test]
+    fn attach_and_detach_run_in_a_window_of_their_own() {
+        in_own_process("per_window_hosting_attach_and_detach");
+    }
+
+    /// A window hosts a subset of a document's spaces: an unhosted space stays
+    /// in the document (it survives the window's flushes, and commands aimed
+    /// at it fail with "not in this window"); `space.attach` hosts one and
+    /// shows it; `space.detach` stops hosting one without ending its terminals;
+    /// `space.new` always hosts the space it makes.
+    #[gpui::test]
+    fn per_window_hosting_attach_and_detach(cx: &mut gpui::TestAppContext) {
+        use crate::{mirror::{Document, Hosted}, model::{Model, Tab}};
+        use serde_json::json;
+        if !running_alone("per_window_hosting_attach_and_detach") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"test","type":"row","children":[]}));
+        view.update_in(cx, |this, window, cx| {
+            let mut model = Model::default();
+            model.add_space("s1", "one", "/one", Tab::new("t1", "", "p1", "a1"));
+            model.add_space("s2", "two", "/two", Tab::new("t2", "", "p2", "a2"));
+            let doc = Document::capture(&model, None, &Hosted::All, None);
+            let slot = this.documents.entry(String::new()).or_default();
+            slot.document = Some(doc);
+            slot.available = true;
+            slot.connected = true;
+            this.hosted = Hosted::Only(["s1".to_owned()].into());
+            this.reapply_document("");
+            assert_eq!(this.model.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1"]);
+            // An unhosted space is not in this window: commands aimed at it fail.
+            let error = this.run_as("space.close", json!({"id":"s2"}), false, window, cx);
+            assert!(error["error"].as_str().unwrap().contains("not in this window"), "{error}");
+            let error = this.run_as("space.select", json!({"id":"s2"}), false, window, cx);
+            assert!(error["error"].as_str().unwrap().contains("not in this window"), "{error}");
+            // Attach hosts it and shows it.
+            assert_eq!(this.run_as("space.attach", json!({"id":"s2"}), false, window, cx), json!({"ok":true}));
+            assert_eq!(this.model.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
+            assert_eq!(this.model.active.as_deref(), Some("s2"));
+            // Detach stops hosting: the space leaves the model, the document keeps it.
+            assert_eq!(this.run_as("space.detach", json!({"id":"s2"}), false, window, cx), json!({"ok":true}));
+            assert_eq!(this.model.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1"]);
+            assert_eq!(this.model.active.as_deref(), Some("s1"));
+            let slot = this.documents.get("").unwrap();
+            let written = Document::capture(&this.model, None, &this.hosted, slot.document.as_ref());
+            assert_eq!(&written, slot.document.as_ref().unwrap(), "the unhosted space survives the flush");
+            // Attaching again brings it back with its tabs.
+            assert_eq!(this.run_as("space.attach", json!({"id":"s2"}), false, window, cx), json!({"ok":true}));
+            assert_eq!(this.model.space("s2").unwrap().name, "two");
+            // space.new always hosts the space it makes.
+            let launch = this.prepare_space("three", None, None, None, None, None, true, window);
+            let made = launch.space.clone();
+            assert!(this.commit_launch(launch, "a3", "/three".into(), true).is_ok());
+            assert!(this.hosted.hosts(&made));
+            assert!(this.model.space(&made).is_some());
+        });
+    }
+
+    #[test]
+    fn detaching_under_all_narrows_in_a_window_of_their_own() {
+        in_own_process("detaching_under_hosted_all_narrows");
+    }
+
+    /// Detaching from a window that hosted everything narrows it to the rest:
+    /// the detached space leaves the model, the document keeps it, and a new
+    /// space still joins when made here (space.new hosts what it makes).
+    #[gpui::test]
+    fn detaching_under_hosted_all_narrows(cx: &mut gpui::TestAppContext) {
+        use crate::{mirror::{Document, Hosted}, model::{Model, Tab}};
+        use serde_json::json;
+        if !running_alone("detaching_under_hosted_all_narrows") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"test","type":"row","children":[]}));
+        view.update_in(cx, |this, window, cx| {
+            let mut model = Model::default();
+            model.add_space("s1", "one", "/one", Tab::new("t1", "", "p1", "a1"));
+            model.add_space("s2", "two", "/two", Tab::new("t2", "", "p2", "a2"));
+            let doc = Document::capture(&model, None, &Hosted::All, None);
+            let slot = this.documents.entry(String::new()).or_default();
+            slot.document = Some(doc);
+            slot.available = true;
+            slot.connected = true;
+            this.reapply_document("");
+            assert_eq!(this.model.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
+            assert_eq!(this.hosted, Hosted::All);
+            assert_eq!(this.run_as("space.detach", json!({"id":"s1"}), false, window, cx), json!({"ok":true}));
+            assert_eq!(this.hosted, Hosted::Only(["s2".to_owned()].into()));
+            assert_eq!(this.model.spaces.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s2"]);
+            let slot = this.documents.get("").unwrap();
+            let written = Document::capture(&this.model, None, &this.hosted, slot.document.as_ref());
+            assert_eq!(&written, slot.document.as_ref().unwrap(), "the detached space stays in the document");
+            let launch = this.prepare_space("three", None, None, None, None, None, true, window);
+            let made = launch.space.clone();
+            assert!(this.commit_launch(launch, "a3", "/three".into(), true).is_ok());
+            assert!(this.hosted.hosts(&made), "space.new hosts what it makes");
+        });
+    }
+
     /// `tab.new {mod, focus: false}` adds the tab at the end of its space,
     /// in the shown space or another, and keeps what is shown; without focus the
     /// new tab is shown.
@@ -10746,10 +10968,10 @@ export default class Probe extends View { render() { return div().child("probe")
             let remote_results = ["server/t2", "server/t1"].map(|addr| (addr.into(), "server/space".into(), tab.map(|_| "server/tab".into())));
             super::adopt_layouts(&mut local, local_results.into(), |_| "/work".into());
             super::adopt_layouts(&mut remote, remote_results.into(), |_| "/work".into());
-            let expected = Document::capture(&local, None);
-            assert_eq!(expected, Document::capture(&remote, Some("server")));
+            let expected = Document::capture(&local, None, &crate::mirror::Hosted::All, None);
+            assert_eq!(expected, Document::capture(&remote, Some("server"), &crate::mirror::Hosted::All, None));
             super::adopt_layout(&mut local, "t2", "space", tab, || "/work".into());
-            assert_eq!(expected, Document::capture(&local, None));
+            assert_eq!(expected, Document::capture(&local, None, &crate::mirror::Hosted::All, None));
         }
     }
 
@@ -10767,7 +10989,7 @@ export default class Probe extends View { render() { return div().child("probe")
         for model in &mut models {
             super::adopt_layout(model, "t2", "space", Some("tab"), || "/work".into());
         }
-        assert_eq!(Document::capture(&models[0], None), Document::capture(&models[1], None));
+        assert_eq!(Document::capture(&models[0], None, &crate::mirror::Hosted::All, None), Document::capture(&models[1], None, &crate::mirror::Hosted::All, None));
         let tab = models[0].tab("tab").unwrap();
         assert_eq!(tab.focused.as_deref(), Some("p1"));
         assert_eq!(tab.zoomed.as_deref(), Some("p1"));
@@ -10794,9 +11016,9 @@ export default class Probe extends View { render() { return div().child("probe")
         super::adopt_layout(&mut model, "t2", "space", Some("other"), || "/work".into());
         assert!(model.tab("tab").unwrap().root.find(&container).is_some());
         assert!(model.tab("other").unwrap().root.find(&format!("{container}:1")).is_some());
-        let expected = crate::mirror::Document::capture(&model, None);
+        let expected = crate::mirror::Document::capture(&model, None, &crate::mirror::Hosted::All, None);
         super::adopt_layout(&mut model, "t2", "space", Some("other"), || "/work".into());
-        assert_eq!(expected, crate::mirror::Document::capture(&model, None));
+        assert_eq!(expected, crate::mirror::Document::capture(&model, None, &crate::mirror::Hosted::All, None));
     }
 
     #[test]
@@ -10809,7 +11031,7 @@ export default class Probe extends View { render() { return div().child("probe")
             first.add_tab_unselected("space", Tab::new("three", "", "p3", "t3"));
 
             let mut last = Model::default();
-            Document::capture(&first, None).replace(&mut last, None);
+            Document::capture(&first, None, &crate::mirror::Hosted::All, None).replace(&mut last, None, &crate::mirror::Hosted::All);
             assert!(last.select_tab("three"));
 
             for model in [&mut first, &mut last] {
@@ -10822,7 +11044,7 @@ export default class Probe extends View { render() { return div().child("probe")
 
             assert_eq!(first.space("space").unwrap().active.as_deref(), Some("one"));
             assert_eq!(last.space("space").unwrap().active.as_deref(), Some("three"));
-            assert_eq!(Document::capture(&first, None), Document::capture(&last, None));
+            assert_eq!(Document::capture(&first, None, &crate::mirror::Hosted::All, None), Document::capture(&last, None, &crate::mirror::Hosted::All, None));
         }
     }
 

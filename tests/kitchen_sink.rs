@@ -178,6 +178,10 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
             }]),
         ),
         (
+            "availableSpaces",
+            json!([]),
+        ),
+        (
             "agents",
             json!([{
                 "address": "t1",

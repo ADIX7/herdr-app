@@ -7,7 +7,7 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace(/^import .*;\n/gm, "").replace("export default class Spaces", "class Spaces").replace(/^export /gm, "");
 
 type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean };
-function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>, runImpl?: (name: string, args: any) => void) {
+function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>, runImpl?: (name: string, args: any) => void, available: unknown[] = []) {
   const calls: string[][] = [];
   const tasks: Promise<unknown>[] = [];
   const availability = [{ name: null as string | null, layout: "ready" }];
@@ -26,7 +26,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
     if (method === "child" && typeof args[0] === "string") labels.push(args[0]);
     return element;
   } });
-  const Spaces = new Function("View", "hc", "localStorage", "spaces", "panes", "run", "v_flex", "h_flex", "div", "svg", "shared", "machines", "exec", "window", "watchFolder", "ScrollHandle", "theme", "layout", "setShared", `${source}; return Spaces;`)(
+  const Spaces = new Function("View", "hc", "localStorage", "spaces", "availableSpaces", "panes", "run", "v_flex", "h_flex", "div", "svg", "shared", "machines", "exec", "window", "watchFolder", "ScrollHandle", "theme", "layout", "setShared", `${source}; return Spaces;`)(
     class {},
     async (args: string[]) => {
       calls.push(args);
@@ -35,7 +35,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
       return reply ?? { code: 0, stdout: "{}", stderr: "" };
     },
     { setItem(key: string, value: string) { storage.set(key, value); }, getItem(key: string) { return storage.get(key) ?? null; } },
-    () => snapshot, () => [],
+    () => snapshot, () => available, () => [],
     runImpl ?? ((name: string, args: { id: string; index: number }) => {
       expect(name).toBe("space.move");
       moves.push(args);
@@ -473,8 +473,8 @@ test("git checks run a few spaces at a time, not every space at once", async () 
 });
 
 // The list scrolls by its direct children, so the active space's place counts machine headers too.
-function scrollHarness(spaces: Space[]) {
-  const h = harness([], new Map(), spaces);
+function scrollHarness(spaces: Space[], available: unknown[] = []) {
+  const h = harness([], new Map(), spaces, undefined, undefined, undefined, available);
   Object.assign(h.view, { git: {}, checked: {}, unsure: new Set(), pending: new Set(), watching: new Map(), folded: new Set(), machines: [] });
   h.view.shown = new Set(spaces.map(s => s.id));
   h.view.born = {};
@@ -592,6 +592,17 @@ test("space rows keep the full label and omit matching git details after an emoj
   expect(rowLabels("🐼 Herdr-App")).toEqual(["🐼", "🐼 Herdr-App", "topic", "↑2"]);
   expect(rowLabels("✌🏻 topic")).toEqual(["✌🏻", "✌🏻 topic", "herdr-app", "↑2"]);
   expect(rowLabels("🐼 topic", "└─")).toEqual(["🐼 topic", "↑2"]);
+});
+
+test("add workspace offers the spaces a loaded document holds that aren't hosted", () => {
+  const h = withHandle(scrollHarness(spaceList(["a"], "a"), [{ id: "s9", name: "Spare", folder: "/spare", machine: "cloud" }]));
+  h.view.render();
+  expect(h.labels).toContain("Add workspace");
+  expect(h.labels).not.toContain("Spare");
+  h.view.adding = true;
+  h.view.render();
+  expect(h.labels).toContain("Spare");
+  expect(h.labels).toContain("cloud · /spare");
 });
 
 test("rollup picks the most urgent agent status in a container", () => {

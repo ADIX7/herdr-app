@@ -193,6 +193,23 @@ export function machines(): { name: string | null; layout: "loading" | "ready" |
 /** Spaces in order. Mods re-render when they change. */
 export function spaces(): SpaceInfo[];
 
+/** A space a loaded document holds that this window doesn't host: something
+ *  `space.attach` can bring into this window. */
+export interface AvailableSpaceInfo {
+  /** The space's id, as `SpaceInfo.id` spells it. */
+  id: string;
+  /** The name it was given, or empty when none was. */
+  name: string;
+  /** Where its new terminals start (empty: that machine's home). */
+  folder: string;
+  /** The machine it lives on (`hc machine ls`), null for this one. */
+  machine: string | null;
+}
+
+/** Spaces present in loaded documents but not hosted by this window, in their
+ *  documents' order. Mods re-render when they change. */
+export function availableSpaces(): AvailableSpaceInfo[];
+
 /** How a terminal shows, from the app's program table (programs.json): the agent's own
  *  report, else the program it runs. Draw `icon` with `svg(icon)` in a color when `tint`
  *  (a one-color glyph), else `image(icon)`. `tile` / `color`: a colored tile with the glyph

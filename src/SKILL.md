@@ -75,6 +75,19 @@ herdr-app do tab-group.close --id tg34 --confirmed true
 must be in the same space. `tab.close`, `tab.rename` and `tab.select` work on
 group tabs like any other.
 
+Each window hosts a subset of the spaces its documents hold; `ls` shows only
+the spaces hosted here. A command aimed at a space this window doesn't host
+fails with "not in this window":
+
+```sh
+herdr-app do space.attach --id sp12   # host a space from a loaded document, and show it
+herdr-app do space.detach --id sp12   # stop showing it here; its terminals keep running
+```
+
+Detach never ends terminals (unlike `space.close`); another window keeps
+showing the space, or `space.attach` brings it back here. `space.new` always
+hosts the space it makes.
+
 For a remote space:
 
 ```sh

@@ -786,6 +786,10 @@ The main ones:
   else in that machine's home),
   `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Herdr's name again),
   `space.move {id, index}`, `space.select {index | id}` (shows the space's top-level tabs), `space.next`, `space.prev`.
+  A window shows a subset of the spaces its documents hold: `space.attach {id}` hosts
+  one it doesn't show yet (from a loaded document) and shows it, `space.detach {id}`
+  stops showing one — its terminals keep running either way (unlike `space.close`);
+  commands aimed at a space this window doesn't host fail with "not in this window".
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?, group?}` (argv: an
   agent to run, task: its first message; group: the container — `""` the space's
@@ -1431,7 +1435,9 @@ All of it is in `herdr.d.ts`. In short:
 
 - Live data: `spaces()` (each with its shown container's tabs — `selection`,
   `"top"` or `{ group }`, says which — its tab-groups with their tabs,
-  status, name, named, folder, machine, branch), `machines()` (name, null for this computer; layout:
+  status, name, named, folder, machine, branch), `availableSpaces()` (the
+  spaces loaded documents hold that this window doesn't show — id, name,
+  folder, machine), `machines()` (name, null for this computer; layout:
   `loading`, `ready`, or `unavailable` on this connection; loading ends on
   the first read even if it fails, and offline machines are unavailable),
   `agents()` (status, app, space, tab, pinned, focused and `since`, which is

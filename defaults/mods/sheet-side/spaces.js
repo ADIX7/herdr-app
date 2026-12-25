@@ -5,7 +5,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, availableSpaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -132,6 +132,7 @@ export class SpaceList {
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
     this.pressed = null;
+    this.adding = false; // the "Add workspace" list is open
     this.over = null;
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
@@ -667,6 +668,26 @@ export class SpaceList {
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
+  // Spaces the loaded documents hold that this window doesn't host: the
+  // "Add workspace" list under the spaces. Clicking one hosts it here
+  // (space.attach); its terminals keep running where it was.
+  addWorkspace(t, collapsed, avail) {
+    if (collapsed || !avail.length) return [];
+    const head = h_flex().id("space-add").h(28).px(8).gap(7).items_center().rounded(8).flex_none()
+      .text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { this.adding = !this.adding; cx.notify(); })
+      .child(svg("mods/workspace-chrome/plus.svg").size(12))
+      .child(div().flex_1().truncate().child("Add workspace"))
+      .child(div().flex_none().text_color(t.muted).child(String(avail.length)));
+    if (!this.adding) return [head];
+    const rows = avail.map((s) => v_flex().id(`space-add-${s.id}`).h(28).px(8).gap(9).items_center().rounded(8).flex_none()
+      .cursor_pointer().hover((h) => h.bg(t.hover))
+      .on_click(() => run("space.attach", { id: s.id }))
+      .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(s.name || s.folder || s.id))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child([s.machine, s.folder].filter(Boolean).join(" · "))));
+    return [head, ...rows];
+  }
+
   rows(t, collapsed, sp) {
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
@@ -692,6 +713,8 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    return this.grouped(t, collapsed, sp, ms, colors);
+    const list = this.grouped(t, collapsed, sp, ms, colors);
+    list.push(...this.addWorkspace(t, collapsed, availableSpaces()));
+    return list;
   }
 }

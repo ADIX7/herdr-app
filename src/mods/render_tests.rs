@@ -157,7 +157,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("props".into(), props),
         ("checking".into(), json!(false)),
         ("machines".into(), json!([{ "name": null, "layout": "ready" }])),
-        ("spaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null),
+        ("spaces".into(), json!([])), ("availableSpaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null),
         ("layout".into(), serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap()),
         ("layoutOptions".into(), json!({})),
         ("layouts".into(), json!(crate::window::shipped_layouts())),
@@ -173,6 +173,9 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("commands".into(), Value::Array(crate::commands::COMMANDS.iter().map(|c| json!({"name":c.name,"about":c.about,"args":c.args.iter().map(|a| json!({"name":a.name,"required":a.required})).collect::<Vec<_>>()})).collect())),
     ]);
     if populated {
+        // One space a loaded document holds that the window doesn't host: the
+        // side panel's "Add workspace" list.
+        values.insert("availableSpaces".into(), json!([{"id":"s3","name":"Spare","folder":"/fixture/spare","machine":null}]));
         values.insert("spaces".into(), json!([
             {"id":"s1","index":1,"name":"Local","folder":"/fixture/project","machine":null,"branch":"main","active":true,"status":"working","tabs":[{"id":"tab1","index":1,"name":"Build","active":true,"status":"working","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":1700000000000i64,"working_since":1700000000000i64}]},
             {"id":"s2","index":2,"name":"Remote","folder":"/remote/project","machine":"remote","branch":null,"active":false,"status":"done","tabs":[{"id":"tab2","index":1,"name":"Done","active":true,"status":"done","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null}]}
@@ -643,6 +646,7 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
     let staged = Staged::new();
     for (props, expected) in [
         (json!({"part":"spaces"}), "Spaces"),
+        (json!({"part":"spaces"}), "Add workspace"),
         (json!({"part":"agents"}), "Agents"),
         (json!({"part":"top"}), "Search"),
         (json!({"part":"foot"}), "This computer"),
@@ -654,6 +658,28 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
         assert!(tree.contains(expected), "{tree}");
     }
+}
+
+/// The side panel's "Add workspace" affordance: a head row counting the spaces a
+/// loaded document holds that this window doesn't host; opening it lists them
+/// (name, then machine · folder) and clicking a row hosts it (space.attach).
+#[gpui::test]
+fn the_side_panel_offers_the_spaces_a_loaded_document_holds(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let values = || {
+        let mut values = fixture(true, json!({"part":"spaces"}), updates("current", "current"));
+        values.insert("availableSpaces".into(), json!([{"id":"s3","name":"Spare","folder":"/fixture/spare","machine":"remote"}]));
+        values
+    };
+    let closed = describe_with_values(cx, &staged, "mods/sheet-side", values(), None).unwrap();
+    assert!(closed.contains("space-add"), "{closed}");
+    assert!(closed.contains("Add workspace"), "{closed}");
+    assert!(!closed.contains("space-add-s3"), "the list starts closed: {closed}");
+    let open = describe_with_values(cx, &staged, "mods/sheet-side", values(), Some("this.spaces.adding = true;")).unwrap();
+    assert!(open.contains("space-add-s3"), "{open}");
+    assert!(open.contains("text \"Spare\""), "{open}");
+    assert!(open.contains("remote · /fixture/spare"), "{open}");
 }
 
 /// A mod's localStorage write lands on the executor; one that lands after the
