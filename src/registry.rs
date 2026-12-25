@@ -40,6 +40,11 @@ pub fn unregister(window_id: &str) {
     windows().retain(|w| w.window_id != window_id);
 }
 
+/// The ids of this process's open windows.
+pub fn ids() -> Vec<String> {
+    windows().iter().map(|w| w.window_id.clone()).collect()
+}
+
 /// This window came to the front: the next unrouted request goes to it.
 pub fn focus(window_id: &str) {
     if let Some(w) = windows().iter_mut().find(|w| w.window_id == window_id) {

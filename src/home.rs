@@ -310,7 +310,16 @@ impl Render for Home {
                                 button("connect", "Connect", true, can_connect)
                                     .when(can_connect, |d| d.on_click(cx.listener(|this, _, w, cx| this.connect(w, cx)))),
                             )
-                            .child(button("quit", "Quit", false, true).on_click(cx.listener(|_, _, _, cx| cx.quit()))),
+                            .child(button("quit", "Quit", false, true).on_click(cx.listener(|_, _, window, cx| {
+                                // Quit closes the start screen with no window: with
+                                // other windows open, quitting the app would tear
+                                // them down too, so only the start screen goes.
+                                if cx.windows().len() > 1 {
+                                    window.remove_window();
+                                } else {
+                                    cx.quit();
+                                }
+                            }))),
                     ),
             )
     }

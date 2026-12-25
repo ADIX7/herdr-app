@@ -47,6 +47,12 @@
       registry keyed by window); `control::listen` keeps one socket but dispatches
       `do`/`ls`/`status` to the most-recently-focused registered window and `raise` to a
       specific window id (default: focused).
+
+      Resolved (phase 4b): the registry is per process, and so is the socket — only the
+      first process owns the control socket (`control::listen` returns when a live socket
+      exists); a second launch is a second process whose windows `do`/`ls`/`status`/`raise`
+      cannot reach. Accepted as the design: windows are independent, and each process
+      serves its own windows.
 - [x] `window.close` closes only that window; quit only when the last window closes.
       `on_app_quit` already iterates all windows — keep.
 - [x] `place.rs` currently keeps one global `window.json`; make placement per-window

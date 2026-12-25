@@ -135,6 +135,31 @@ pub fn new_window_id() -> String {
     format!("w{:016x}{:016x}", random(), random())
 }
 
+/// Deletes the files of window ids no window of this process holds: the
+/// `windows/<id>/` folders and `window-<id>.json` places past launches leave
+/// behind. `keep` holds the current ids; the legacy `window.json` stays.
+pub fn prune_stale(keep: &[&str]) {
+    prune_in(&crate::mods::app_dir(), keep)
+}
+
+fn prune_in(home: &std::path::Path, keep: &[&str]) {
+    if let Ok(entries) = std::fs::read_dir(home.join("windows")) {
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if keep.contains(&id.as_str()) || !entry.path().is_dir() { continue; }
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            let Some(id) = name.strip_prefix("window-").and_then(|id| id.strip_suffix(".json")) else { continue };
+            if keep.contains(&id) || !entry.path().is_file() { continue; }
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// After the window moved or resized: written once it settles (the task
 /// replaces the last one, which cancels it).
 pub fn changed(window: &Window, cx: &App, window_id: &str) -> Option<Task<()>> {
@@ -152,5 +177,31 @@ pub fn save(window: &Window, cx: &App, window_id: &str) {
     note(window, cx, window_id);
     if let Some(p) = NOW.with(|now| now.borrow().get(window_id).cloned()) {
         write(&p, window_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past launches leave `windows/<id>/` and `window-<id>.json` behind:
+    /// pruning keeps the kept ids and the legacy file, drops the rest.
+    #[test]
+    fn prune_stale_drops_past_launch_files_and_keeps_the_rest() {
+        let home = std::env::temp_dir().join(format!("herdr-place-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("windows/keep")).unwrap();
+        std::fs::create_dir_all(home.join("windows/old")).unwrap();
+        std::fs::write(home.join("windows/keep/view.json"), "{}").unwrap();
+        std::fs::write(home.join("window-keep.json"), "{}").unwrap();
+        std::fs::write(home.join("window-old.json"), "{}").unwrap();
+        std::fs::write(home.join("window.json"), "{}").unwrap();
+        prune_in(&home, &["keep"]);
+        assert!(home.join("windows/keep/view.json").is_file(), "the kept window's files stay");
+        assert!(home.join("window-keep.json").is_file());
+        assert!(home.join("window.json").is_file(), "the legacy place stays");
+        assert!(!home.join("windows/old").exists(), "a past launch's folder goes");
+        assert!(!home.join("window-old.json").exists(), "a past launch's place goes");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

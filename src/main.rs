@@ -268,8 +268,8 @@ pub struct Launch {
     pub hosted: crate::mirror::Hosted,
     /// The view to restore when the first document arrives.
     pub view: Option<crate::mirror::View>,
-    /// A command to run once the window is up (the start screen's new
-    /// workspace): `(name, args)`.
+    /// A command to run once the window's first document loads (the start
+    /// screen's new workspace): `(name, args)`.
     pub start_command: Option<(String, serde_json::Value)>,
 }
 

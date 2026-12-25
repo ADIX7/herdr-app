@@ -605,6 +605,9 @@ pub struct AppWindow {
     /// Each machine owns a document; the empty key is this core.
     documents: std::collections::BTreeMap<String, crate::mirror_sync::Slot>,
     initial_view: Option<crate::mirror::View>,
+    /// The start screen's new workspace command, waiting for this window's
+    /// first document to make the local slot available (`documents_updated`).
+    pending_start: Option<(String, serde_json::Value)>,
     /// `hosted.json` as last written (an identical write is skipped).
     written_hosted: String,
     pointer: Point<Pixels>,
@@ -667,15 +670,18 @@ impl AppWindow {
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let window_id = launch.window_id;
+        // Every launch mints a fresh id and leaves `windows/<id>/` and
+        // `window-<id>.json` behind; prune the ids this process no longer
+        // holds (the current window's and the legacy `window.json` stay).
+        let registered = crate::registry::ids();
+        let keep: Vec<&str> = registered.iter().map(String::as_str).chain(std::iter::once(window_id.as_str())).collect();
+        crate::place::prune_stale(&keep);
         let _ = std::fs::create_dir_all(file(&format!("windows/{window_id}")));
         // This window's own request channel: the registry routes control and
         // mod requests to it. The start screen's choices come with the launch;
         // nothing is read back from disk (a fresh window is a fresh start).
         let (requests_tx, requests) = async_channel::unbounded();
         crate::registry::register(window_id.clone(), requests_tx.clone());
-        if let Some((name, args)) = launch.start_command {
-            let _ = requests_tx.try_send(Request::Run { name, args });
-        }
         let mut w = AppWindow {
             core,
             runtime,
@@ -754,6 +760,7 @@ impl AppWindow {
                 [(String::new(), local)].into()
             },
             initial_view: launch.view,
+            pending_start: launch.start_command,
             written_hosted: String::new(),
             pointer: Point::default(),
             drag_from: None,
@@ -2549,6 +2556,17 @@ impl AppWindow {
             if conflict {
                 self.layout_notice("Layout changed elsewhere", "The other screen's layout is shown.", window, cx);
             }
+        }
+        // The start screen's new workspace command waits for this window's
+        // first document: a layout command before the first read fails as
+        // unavailable, so it runs the moment the local slot is available.
+        // The availability check comes first: a failed first read keeps the
+        // command waiting instead of dropping it.
+        if !self.draining
+            && self.documents.get("").is_some_and(|slot| slot.available)
+            && let Some((name, args)) = self.pending_start.take()
+        {
+            self.run(&name, args, window, cx);
         }
         if let Some(machines) = machines {
             // Temporary machines are agents' short-lived sandboxes: the app leaves them out.
@@ -7639,6 +7657,36 @@ pub(crate) mod tests {
         assert_ne!(first_id, second_id, "each window has its own id");
         assert_eq!(first_spaces, ["s1"], "the first window hosts only what it was launched with");
         assert_eq!(second_spaces, ["s1", "s2"], "Hosted::All hosts everything the document holds");
+    }
+
+    #[test]
+    fn new_workspace_command_waits_for_the_first_document() {
+        in_own_process("start_command_waits_for_the_first_document");
+    }
+
+    /// The start screen's new workspace command runs with the first document
+    /// load, not at construction: before that read the local slot is not yet
+    /// available and every layout command would fail as unavailable.
+    #[gpui::test]
+    fn start_command_waits_for_the_first_document(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("start_command_waits_for_the_first_document") { return; }
+        prepare_test_home(cx, "unused", "", json!({"id":"test","type":"row","children":[]}));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut launch = launch(crate::mirror::Hosted::All);
+            launch.start_command = Some(("space.new".to_owned(), json!({ "name": "first" })));
+            super::AppWindow::with_file_events(crate::hc::offline(), launch, None, window, cx)
+        });
+        view.update(cx, |this, _| assert!(this.pending_start.is_some(), "the command waits on the window until the first document"));
+        view.update_in(cx, |this, window, cx| {
+            // A failed first read keeps the command waiting instead of dropping it.
+            this.documents_updated(None, vec![(String::new(), crate::mirror_sync::Outcome::Unavailable("offline".into()))], window, cx);
+            assert!(this.pending_start.is_some(), "a failed first read keeps the command waiting");
+            // The read that succeeds makes the local slot available: the command runs.
+            this.documents_updated(None, vec![(String::new(), crate::mirror_sync::Outcome::Read(crate::mirror::Document::default(), 1))], window, cx);
+            assert!(this.pending_start.is_none(), "the start command ran with the first available document");
+            assert_eq!(this.pending_launches.len(), 1, "space.new reached the launch");
+        });
     }
 
     #[test]
