@@ -10,14 +10,27 @@ import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared,
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 export function place(s, ps) {
-  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  const tabs = new Set(allTabs(s).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+}
+
+// Every tab of a space: its shown container's, then each tab-group's.
+const allTabs = (s) => [...(s.tabs ?? []), ...(s.groups ?? []).flatMap((g) => g.tabs ?? [])];
+
+// The most urgent agent status among a container's tabs (blocked > done > working > idle).
+const PRIORITY = { blocked: 4, done: 3, working: 2, idle: 1 };
+function rollup(tabs) {
+  let best = null;
+  for (const tab of tabs ?? []) {
+    if (tab.status && (best === null || PRIORITY[tab.status] > PRIORITY[best])) best = tab.status;
+  }
+  return best;
 }
 
 function spaceLocations(sp, ps) {
   const spaceByTab = new Map();
   const cwdBySpace = new Map();
-  for (const s of sp) for (const tab of s.tabs ?? []) spaceByTab.set(tab.id, s.id);
+  for (const s of sp) for (const tab of allTabs(s)) spaceByTab.set(tab.id, s.id);
   // Pane order decides the first live folder, even for a space with multiple tabs.
   for (const pane of ps) {
     const id = spaceByTab.get(pane.tab);
@@ -411,9 +424,11 @@ export class SpaceList {
   grouped(t, collapsed, sp, ms, colors) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const draw = r => {
+    // A space draws as its row plus its tab-groups' rows indented under it; the
+    // rail (collapsed) keeps one cell per space.
+    const kids = (r) => {
       const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+      return collapsed ? [this.compact(r, t, fill)] : [this.row(r, t, fill, fromIndex, sp), ...this.groupRows(r.w, t, fill)];
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -428,8 +443,15 @@ export class SpaceList {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      const out = [];
+      let at = 0;
+      for (const r of rows) {
+        const ks = kids(r);
+        if (r.w.active && this.activeAt < 0) this.activeAt = at;
+        out.push(...ks);
+        at += ks.length;
+      }
+      return out;
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
@@ -487,11 +509,50 @@ export class SpaceList {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.flatMap(r => kids(r)) : [loading(m) ? loadingRow(m) : cell(empty)])];
+      let offset = -1, seen = 0;
+      if (!folded) {
+        for (const r of mine) {
+          const ks = kids(r);
+          if (r.w.active && offset < 0) offset = seen;
+          seen += ks.length;
+        }
+      }
+      if (offset >= 0) this.activeAt = before + 1 + guidance.length + offset;
       before += items.length;
       return items;
+    });
+  }
+
+  // A space's tab-groups, indented under it as workspace-like rows: its mark,
+  // its name, and the most urgent agent status in its tabs. Clicking one shows
+  // its tabs (tab-group.select); only the shown container's row is highlighted.
+  groupRows(w, t, fill) {
+    const selection = w.selection ?? "top";
+    const shown = typeof selection === "object" && selection ? selection.group : null;
+    return (w.groups ?? []).map((g) => {
+      const on = w.active && shown === g.id;
+      const status = rollup(g.tabs);
+      const emoji = EMOJI.exec(g.name)?.[0];
+      return v_flex()
+        .relative()
+        .id(`tab-group-${g.id}`)
+        .px(8)
+        .h(28)
+        .flex_none()
+        .justify_center()
+        .rounded(7)
+        .cursor_pointer()
+        .when(on, (el) => el.bg(t.selected))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_click(() => run("tab-group.select", { id: g.id }))
+        .child(h_flex().pl(22).gap(9).items_center()
+          .child(lettersOn() ? letterMark(g.name, fill, 15, 9)
+            : emoji ? div().text_size(12).child(emoji)
+            : div().size(12).rounded(4).bg(fill).opacity(on ? 1 : 0.75))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji ? g.name.slice(emoji.length).trimStart() : g.name))
+          .child(div().flex_1())
+          .when(Boolean(status), (el) => el.child(div().flex_none().text_color(tone(t, status)).child(glyph(status)))));
     });
   }
 
@@ -525,7 +586,9 @@ export class SpaceList {
   }
 
   row({ w, i, g, tree }, t, fill, fromIndex, sp) {
-    const on = w.active;
+    // The workspace row is the selected container only while its top-level tabs
+    // are what show; a selected tab-group highlights its own row instead.
+    const on = w.active && (w.selection ?? "top") === "top";
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     return v_flex()

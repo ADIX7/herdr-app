@@ -7,7 +7,7 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace(/^import .*;\n/gm, "").replace("export default class Spaces", "class Spaces").replace(/^export /gm, "");
 
 type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean };
-function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>) {
+function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>, runImpl?: (name: string, args: any) => void) {
   const calls: string[][] = [];
   const tasks: Promise<unknown>[] = [];
   const availability = [{ name: null as string | null, layout: "ready" }];
@@ -36,10 +36,10 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
     },
     { setItem(key: string, value: string) { storage.set(key, value); }, getItem(key: string) { return storage.get(key) ?? null; } },
     () => snapshot, () => [],
-    (name: string, args: { id: string; index: number }) => {
+    runImpl ?? ((name: string, args: { id: string; index: number }) => {
       expect(name).toBe("space.move");
       moves.push(args);
-    },
+    }),
     ...Array(4).fill(() => element), () => null, () => availability, execGit, () => ({ active: true }), watch,
     ScrollHandle, theme, () => env.layout, () => {},
   );
@@ -592,4 +592,33 @@ test("space rows keep the full label and omit matching git details after an emoj
   expect(rowLabels("🐼 Herdr-App")).toEqual(["🐼", "🐼 Herdr-App", "topic", "↑2"]);
   expect(rowLabels("✌🏻 topic")).toEqual(["✌🏻", "✌🏻 topic", "herdr-app", "↑2"]);
   expect(rowLabels("🐼 topic", "└─")).toEqual(["🐼 topic", "↑2"]);
+});
+
+test("rollup picks the most urgent agent status in a container", () => {
+  const rollup = new Function(`${source}; return rollup;`)();
+  expect(rollup([])).toBeNull();
+  expect(rollup(undefined)).toBeNull();
+  expect(rollup([{ id: "t1" }, { status: "idle" }])).toBe("idle");
+  expect(rollup([{ status: "working" }, { status: "idle" }])).toBe("working");
+  expect(rollup([{ status: "done" }, { status: "blocked" }, { status: "working" }])).toBe("blocked");
+});
+
+test("tab-group rows name their group, show its most urgent status, and select it on click", () => {
+  const clicks: { name: string; args: unknown }[] = [];
+  const h = harness([], new Map(), [], undefined, undefined, (name: string, args: unknown) => { clicks.push({ name, args }); });
+  const t = new Proxy({}, { get: () => "#000000" });
+  const groups = [
+    { id: "tg1", name: "backend", tabs: [{ id: "t1", status: "blocked" }, { id: "t2", status: "idle" }] },
+    { id: "tg2", name: "2", tabs: [] },
+  ];
+  const w = { id: "s1", name: "main", active: true, selection: { group: "tg2" }, groups };
+  h.labels.length = 0;
+  expect(h.view.groupRows(w, t)).toHaveLength(2);
+  expect(h.labels).toEqual(["B", "backend", "●", "2", "2"]);
+  // A shown group's tabs are already listed under the space row, so a group row
+  // carries only the group's name and status.
+  h.labels.length = 0;
+  h.view.groupRows({ ...w, groups: [groups[0]] }, t);
+  h.handlers.on_click({}, h.cx);
+  expect(clicks).toEqual([{ name: "tab-group.select", args: { id: "tg1" } }]);
 });

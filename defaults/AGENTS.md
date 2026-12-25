@@ -128,6 +128,12 @@ the highlighted line shows where it will land.
   `recent`).
   The + menu opens agents in unnamed tabs. The tab bar follows the
   agent and shows the shell again after exit. Double-click a tab to set its name.
+- A **tab-group** is a sub-workspace inside a space: its own tabs, between
+  the space and its tabs. Not recursive: a tab-group holds tabs only.
+  One container per space shows at a time — the space's top-level tabs, or
+  one tab-group; `space.select` shows the top level, `tab-group.select`
+  shows a group. Each container remembers its own selected tab. One nobody
+  named is called by its place (1, 2, ...); `tab-group.rename` names it.
 - A tab can be **settled** (`tab.settle`): put away on this screen, still running;
   `settled` on each tab. The shipped layouts don't use it (they list every
   tab); a mod that does can hide or fold settled tabs. Showing one, or an
@@ -767,7 +773,7 @@ you use the same list. `herdr-app commands` prints every one with its arguments
 (which are required) and what it does. Unknown argument names are errors and list
 valid names; they never fall back to the current target. For example, closing a
 space uses `herdr-app do space.close --id <id> --confirmed true`, not `--space`.
-Target IDs (`id`, `pane`, `space`, `terminal`) must be strings. Other non-null
+Target IDs (`id`, `pane`, `space`, `terminal`, `tab`, `group`) must be strings. Other non-null
 types are rejected before a current-target default applies; null means omitted.
 The main ones:
 
@@ -779,20 +785,31 @@ The main ones:
   the focused terminal's folder when that terminal is on the same machine,
   else in that machine's home),
   `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Herdr's name again),
-  `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
+  `space.move {id, index}`, `space.select {index | id}` (shows the space's top-level tabs), `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
-- Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
-  agent to run, task: its first message). Agents run in your interactive
+- Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?, group?}` (argv: an
+  agent to run, task: its first message; group: the container — `""` the space's
+  top level, a tab-group id that group, default the shown container). Agents run in your interactive
   shell (including fish), which stays open after the agent exits. A terminal
   that exits with a nonzero code within two seconds of launch shows an error
   toast with its exit code and last output lines. Or `tab.new {name?, space?, mod,
-  props?, focus?}` for a tab whose only pane is a mod (a file, a board; split a shell
+  props?, focus?, group?}` for a tab whose only pane is a mod (a file, a board; split a shell
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
-  `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
+  `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by, group?}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping; group moves it to another container and needs index),
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
+- Tab-groups (a space's sub-workspaces of tabs, never recursive):
+  `tab-group.new {name?, space?, tab?}` (name default: none, so it's called by
+  its number; space default: the shown one; tab: an existing tab's id to move
+  into it — the tab must be in the same space. The new group is shown at once),
+  `tab-group.close {id?, confirmed?}` (default: the shown group; ends its tabs'
+  terminals, asks first unless confirmed; the space shows its next container),
+  `tab-group.rename {id?, name}` ("": its number again; asks the person when no
+  name), `tab-group.move {id, index}` (1 = first; groups only, never tabs),
+  `tab-group.select {id?}` (default: the shown group; shows its tabs only).
+  `tab.close`, `tab.rename` and `tab.select` work on group tabs too.
 - New spaces and tabs are shown at once, unless the person moved to another
   space, tab, or pane while the launch started (use the returned ids rather than
   assuming focus). `focus: false` on `space.new` or
@@ -1412,8 +1429,9 @@ The full surface is in `gpui-kit.d.ts` next to this file.
 
 All of it is in `herdr.d.ts`. In short:
 
-- Live data: `spaces()` (each with its tabs, status, name, named, folder,
-  machine, branch), `machines()` (name, null for this computer; layout:
+- Live data: `spaces()` (each with its shown container's tabs — `selection`,
+  `"top"` or `{ group }`, says which — its tab-groups with their tabs,
+  status, name, named, folder, machine, branch), `machines()` (name, null for this computer; layout:
   `loading`, `ready`, or `unavailable` on this connection; loading ends on
   the first read even if it fails, and offline machines are unavailable),
   `agents()` (status, app, space, tab, pinned, focused and `since`, which is

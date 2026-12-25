@@ -82,22 +82,39 @@ export default class Picker extends View {
       addrs.forEach(walk);
       return n;
     };
+    const ctxRow = (w, ctx) => {
+      const mine = all.filter((a) => a.tab === ctx.id);
+      return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
+    };
     const groups = spaces().map((w) => {
-      const ctxs = w.tabs
-        .map((ctx) => {
-          const mine = all.filter((a) => a.tab === ctx.id);
-          return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
-        })
+      // The shown container's tabs first, then each tab-group with its own tabs
+      // nested under it (the shown group's tabs are already listed above).
+      const shown = typeof (w.selection ?? "top") === "object" ? w.selection.group : null;
+      const ctxs = (w.tabs ?? [])
+        .map((ctx) => ctxRow(w, ctx))
         .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f));
-      return { w, ctxs };
+      const groupRows = (w.groups ?? [])
+        .map((g) => ({
+          g,
+          ctxs: (g.id === shown ? [] : g.tabs ?? [])
+            .map((ctx) => ctxRow(w, ctx))
+            .filter((c) => !f || [w.name, g.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f)),
+        }))
+        .filter((gr) => !f || [w.name, gr.g.name].join(" ").toLowerCase().includes(f) || gr.ctxs.length);
+      return { w, ctxs, groupRows };
     });
-    const busy = groups.filter((p) => p.w.status && p.ctxs.length);
-    const quiet = groups.filter((p) => !p.w.status && p.ctxs.length);
+    const has = (p) => p.ctxs.length || p.groupRows.some((gr) => gr.ctxs.length);
+    const busy = groups.filter((p) => p.w.status && has(p));
+    const quiet = groups.filter((p) => !p.w.status && has(p));
     busy.sort((a, b) => (b.w.status === "blocked") - (a.w.status === "blocked"));
     const out = [];
     const add = (p) => {
       out.push({ kind: "head", w: p.w });
       for (const c of p.ctxs) out.push({ kind: "ctx", ...c });
+      for (const gr of p.groupRows) {
+        out.push({ kind: "group", w: p.w, g: gr.g });
+        for (const c of gr.ctxs) out.push({ kind: "ctx", ...c, indent: true });
+      }
     };
     busy.forEach(add);
     if (quiet.length) {
@@ -121,6 +138,7 @@ export default class Picker extends View {
     }
     this.close();
     if (r.kind === "ctx") run("tab.select", { id: r.ctx.id });
+    else if (r.kind === "group") run("tab-group.select", { id: r.g.id });
     else if (r.kind === "new") run("tab.new");
     else if (r.kind === "space") run("space.new", { machine: r.machine ?? "" });
   }
@@ -141,7 +159,7 @@ export default class Picker extends View {
     // One continuous strip: each row (and the group title before it) at a fixed
     // y. Scrolling moves the strip only as far as it takes to keep the selected
     // row in view, so the arrows can't run the selection off the list.
-    const H = { head: 29, earlier: 35, new: 36, ctx: 32, space: 32 };
+    const H = { head: 29, earlier: 35, new: 36, group: 29, ctx: 32, space: 32 };
     const tops = [];
     let y = 0;
     rows.forEach((r) => { tops.push(y); y += H[r.kind] ?? 32; });
@@ -211,13 +229,32 @@ export default class Picker extends View {
           .child(div().w(12).child("+"))
           .child(label);
       }
+      if (r.kind === "group") {
+        return h_flex()
+          .id(`pk-group-${r.g.id}`)
+          .mx(4)
+          .pl(22)
+          .pr(10)
+          .h(29)
+          .rounded(7)
+          .gap(10)
+          .items_center()
+          .cursor_pointer()
+          .when(on, (el) => el.bg(t.hover))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => this.go(r))
+          .child(svg("mods/workspace-chrome/layers.svg").size(13).flex_none().text_color(t.dim))
+          .child(div().flex_1().truncate().text_color(t.foreground).child(r.g.name))
+          .child(div().text_size(11).text_color(t.dim).child(`${(r.g.tabs ?? []).length} ${(r.g.tabs ?? []).length === 1 ? "tab" : "tabs"}`));
+      }
       const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
       const here = r.w.active && r.ctx.active;
       return h_flex()
         .id(`pk-${r.ctx.id}`)
         .mx(4)
         .px(10)
-.h(32)
+        .when(Boolean(r.indent), (el) => el.pl(22))
+        .h(32)
         .rounded(7)
         .gap(10)
         .items_center()

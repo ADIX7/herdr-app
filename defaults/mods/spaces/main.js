@@ -22,7 +22,7 @@ const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 function place(s, ps) {
-  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  const tabs = new Set(allTabs(s).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
@@ -76,6 +76,19 @@ export function glyph(status) {
 export function tone(t, status) {
   return t[status] ?? t.unknown;
 }
+
+// The most urgent agent status among a container's tabs (blocked > done > working > idle).
+const PRIORITY = { blocked: 4, done: 3, working: 2, idle: 1 };
+export function rollup(tabs) {
+  let best = null;
+  for (const tab of tabs ?? []) {
+    if (tab.status && (best === null || PRIORITY[tab.status] > PRIORITY[best])) best = tab.status;
+  }
+  return best;
+}
+
+// Every tab of a space: its shown container's, then each tab-group's.
+const allTabs = (s) => [...(s.tabs ?? []), ...(s.groups ?? []).flatMap((g) => g.tabs ?? [])];
 
 export default class Spaces extends View {
   init(_props, cx) {
@@ -139,7 +152,7 @@ export default class Spaces extends View {
     for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
     this.at = at;
     const spaceOf = {};
-    for (const s of sp) for (const t of s.tabs ?? []) spaceOf[t.id] = s;
+    for (const s of sp) for (const t of allTabs(s)) spaceOf[t.id] = s;
     const busy = {};
     for (const p of ps) {
       if (!p.terminal || !spaceOf[p.tab]) continue;
@@ -353,7 +366,9 @@ export default class Spaces extends View {
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
     const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+    // A space draws as its row plus its tab-groups' rows indented under it; the
+    // rail (collapsed) keeps one cell per space.
+    const kids = (r) => (collapsed ? [this.compact(r, t)] : [this.row(r, t), ...this.groupRows(r.w, t)]);
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
@@ -367,8 +382,15 @@ export default class Spaces extends View {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      const out = [];
+      let at = 0;
+      for (const r of rows) {
+        const ks = kids(r);
+        if (r.w.active && this.activeAt < 0) this.activeAt = at;
+        out.push(...ks);
+        at += ks.length;
+      }
+      return out;
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
@@ -425,11 +447,55 @@ export default class Spaces extends View {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.flatMap(r => kids(r)) : [loading(m) ? loadingRow(m) : cell(empty)])];
+      let offset = -1, seen = 0;
+      if (!folded) {
+        for (const r of mine) {
+          const ks = kids(r);
+          if (r.w.active && offset < 0) offset = seen;
+          seen += ks.length;
+        }
+      }
+      if (offset >= 0) this.activeAt = before + 1 + guidance.length + offset;
       before += items.length;
       return items;
+    });
+  }
+
+  // A space's tab-groups, indented under it as workspace-like rows: its mark,
+  // its name, and the most urgent agent status in its tabs. Clicking one shows
+  // its tabs (tab-group.select); only the shown container's row is highlighted.
+  groupRows(w, t) {
+    const selection = w.selection ?? "top";
+    const shown = typeof selection === "object" && selection ? selection.group : null;
+    const colors = shared("space.colors") ?? {};
+    const color = colors[w.id] ?? "ansi6";
+    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    return (w.groups ?? []).map((g) => {
+      const on = w.active && shown === g.id;
+      const status = rollup(g.tabs);
+      return v_flex()
+        .relative()
+        .id(`tab-group-${g.id}`)
+        .px(8)
+        .h(28)
+        .flex_none()
+        .justify_center()
+        .rounded(8)
+        .cursor_pointer()
+        .when(on, (el) => el.bg(t.selected))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_click(() => run("tab-group.select", { id: g.id }))
+        .child(
+          h_flex()
+            .pl(22)
+            .gap(9)
+            .items_center()
+            .child(h_flex().size(15).flex_none().rounded(4).bg(fill).items_center().justify_center().text_size(9).font_bold().text_color("#ffffff").child(spaceAvatar(g.name)))
+            .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(g.name))
+            .child(div().flex_1())
+            .when(Boolean(status), (el) => el.child(div().flex_none().text_color(tone(t, status)).child(glyph(status)))),
+        );
     });
   }
 
@@ -463,7 +529,9 @@ export default class Spaces extends View {
   }
 
   row({ w, i, g, tree }, t) {
-    const on = w.active;
+    // The workspace row is the selected container only while its top-level tabs
+    // are what show; a selected tab-group highlights its own row instead.
+    const on = w.active && (w.selection ?? "top") === "top";
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";

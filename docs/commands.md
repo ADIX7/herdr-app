@@ -60,7 +60,7 @@ Move a space to a position (1 = first).
 
 ## `tab.new`
 
-Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). It is shown at once; focus false adds it last in its space and keeps the shown space and the target space's selected tab. With no space open, a person's new tab starts a space (as space.new).
+Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). `group` chooses the container: "" the space's top level, a tab-group id that group; default the shown container. It is shown at once; focus false adds it last in its container and keeps the shown space and the target space's selected tab. With no space open, a person's new tab starts a space (as space.new).
 
 | Argument | Required |
 |---|---|
@@ -72,6 +72,7 @@ Make a tab in a space (default: the selected one; name default: none, so it's ca
 | `mod` | no |
 | `props` | no |
 | `focus` | no |
+| `group` | no |
 
 ## `tab.close`
 
@@ -93,13 +94,14 @@ Rename a tab (asks the person when no name; an empty name: called by its number 
 
 ## `tab.move`
 
-Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping.
+Move a tab (the active one if no id) to a position in its container (1 = first), or `by` places left (-) or right (+), wrapping. `group` moves it to another container: "" the space's top level, a tab-group id that group; default its own. `group` needs `index`, not `by`.
 
 | Argument | Required |
 |---|---|
 | `id` | no |
 | `index` | no |
 | `by` | no |
+| `group` | no |
 
 ## `pane.split`
 
@@ -177,7 +179,7 @@ End a terminal and its sub-agents. Spare branches whose first sub-agent has a pa
 
 ## `space.select`
 
-Show a space (by position or id).
+Show a space (by position or id): its top-level tabs render.
 
 | Argument | Required |
 |---|---|
@@ -195,6 +197,51 @@ No arguments.
 Show the previous space.
 
 No arguments.
+
+## `tab-group.new`
+
+Make a tab-group in a space (default: the selected one): a sub-workspace of tabs, shown at once. Name default: none, so it's called by its number; `tab` is an existing tab's id to move into it (the tab must be in the same space).
+
+| Argument | Required |
+|---|---|
+| `name` | no |
+| `space` | no |
+| `tab` | no |
+
+## `tab-group.close`
+
+Close a tab-group (default: the shown one) and end its tabs' terminals (asks first unless confirmed); the space shows its next container.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+| `confirmed` | no |
+
+## `tab-group.rename`
+
+Rename a tab-group (default: the shown one; asks the person when no name; an empty name: called by its number again).
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+| `name` | no |
+
+## `tab-group.move`
+
+Move a tab-group to a position in its space (1 = first). Groups only, never tabs.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+| `index` | yes |
+
+## `tab-group.select`
+
+Show a tab-group's tabs (default: the shown one): its space becomes the shown space and only its tabs render.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
 
 ## `tab.select`
 

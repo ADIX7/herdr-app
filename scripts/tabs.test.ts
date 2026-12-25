@@ -108,6 +108,27 @@ test("each wheel notch switches one tab", () => {
   expect(commands).toEqual(["tab.next", "tab.next", "tab.prev"]);
 });
 
+// The strip renders the shown container's tabs alone: spaces() now carries
+// only that container's tabs in `tabs`, groups beside them.
+function strip(space: unknown) {
+  const vals = { ...values, spaces: () => [space] };
+  const Strip = new Function(...Object.keys(vals), source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(vals));
+  const view = new Strip();
+  view.init();
+  return view.render() as Element;
+}
+
+test("the strip shows the shown container's tabs only, and an all-grouped workspace keeps its new-tab affordance", () => {
+  // A shown group renders its own tabs; the space's other tabs are not in `tabs`.
+  const group = strip({ id: "s1", active: true, selection: { group: "tg1" }, tabs: [{ id: "t9", name: "in group" }], groups: [{ id: "tg1", name: "g", tabs: [{ id: "t9" }] }] });
+  expect(group.findById("tab-t9")).toBeDefined();
+  expect(group.findById("tab-t1")).toBeUndefined();
+  // All tabs grouped: the top level shows an empty strip, still with "+".
+  const top = strip({ id: "s1", active: true, selection: "top", tabs: [], groups: [{ id: "tg1", name: "g", tabs: [{ id: "t9" }] }] });
+  expect(top.findById("tab-scroll")!.nodes).toHaveLength(0);
+  expect(top.findById("tab-new")).toBeDefined();
+});
+
 const label = new Function("View", `${source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "class Tabs")}; return label;`)(class {});
 
 const claude = { program: { name: "Claude Code", key: "claude", agent: true }, title: "my-task" };

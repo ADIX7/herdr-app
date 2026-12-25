@@ -420,6 +420,11 @@ impl Model {
         self.spaces.iter().find(|p| p.all_tabs().any(|c| c.id == node || c.root.find(node).is_some()))
     }
 
+    /// The space holding a tab-group.
+    pub fn space_of_group(&self, id: &str) -> Option<&Space> {
+        self.spaces.iter().find(|p| p.group(id).is_some())
+    }
+
     /// The tab holding a node (pane, container).
     pub fn tab_of(&self, node: &str) -> Option<&Tab> {
         self.tabs().find(|c| c.root.find(node).is_some())
@@ -455,6 +460,14 @@ impl Model {
         }
         let container = p.container_of(&c.id).unwrap_or(None);
         (p.container_tabs(container).iter().position(|x| x.id == c.id).unwrap_or(0) + 1).to_string()
+    }
+
+    /// What a tab-group is called: its name, else its place in its space (1, 2, ...).
+    pub fn group_name(p: &Space, g: &TabGroup) -> String {
+        if !g.name.is_empty() {
+            return g.name.clone();
+        }
+        (p.groups.iter().position(|x| x.id == g.id).unwrap_or(0) + 1).to_string()
     }
 
     pub fn add_space(&mut self, id: &str, name: &str, folder: &str, ctx: Tab) {
@@ -990,28 +1003,51 @@ pub struct FolderInfo {
 /// (else it's Herdr's automatic name, which a mod may show its own way).
 pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home: &str) -> Value {
     let active = p.active_tab().map(|c| c.id.clone());
+    // The shown container: its tabs render as the space's `tabs`; a group's tabs
+    // ride along under `groups` with the container they belong to.
+    let shown = p.active_tab_group.as_deref().and_then(|id| p.group(id));
+    let tab_json = |group: Option<&str>, i: usize, c: &Tab, active: Option<&str>| {
+        json!({
+            "id": c.id,
+            "index": i + 1,
+            "name": Model::tab_name(p, c),
+            "named": !c.name.is_empty(),
+            "active": active == Some(c.id.as_str()),
+            "group": group,
+            "status": m.rollup(&addresses(&c.root)),
+            "panes": c.root.panes().len(),
+            "zoomed": c.zoomed.is_some(),
+            "settled": c.settled.is_some(),
+            "settled_at": c.settled,
+            "changed_at": m.changed_at(c),
+            "working_since": m.working_since(c),
+        })
+    };
     let tabs: Vec<Value> = p
-        .tabs
+        .shown_tabs()
         .iter()
         .enumerate()
-        .map(|(i, c)| {
+        .map(|(i, c)| tab_json(shown.map(|g| g.id.as_str()), i, c, active.as_deref()))
+        .collect();
+    let groups: Vec<Value> = p
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| {
+            // Only the shown group's tabs are shown; its active tab is shown with it.
+            let g_shown = shown.is_some_and(|s| s.id == g.id);
+            let g_active = g_shown.then(|| g.active_tab().map(|c| c.id.clone())).flatten();
             json!({
-                "id": c.id,
-                "index": i + 1,
-                "name": Model::tab_name(p, c),
-                "named": !c.name.is_empty(),
-                "active": Some(&c.id) == active.as_ref(),
-                "status": m.rollup(&addresses(&c.root)),
-                "panes": c.root.panes().len(),
-                "zoomed": c.zoomed.is_some(),
-                "settled": c.settled.is_some(),
-                "settled_at": c.settled,
-                "changed_at": m.changed_at(c),
-                "working_since": m.working_since(c),
+                "id": g.id,
+                "index": gi + 1,
+                "name": Model::group_name(p, g),
+                "named": !g.name.is_empty(),
+                "active": g_shown,
+                "tabs": g.tabs.iter().enumerate().map(|(i, c)| tab_json(Some(g.id.as_str()), i, c, g_active.as_deref())).collect::<Vec<_>>(),
             })
         })
         .collect();
-    let all: Vec<String> = p.tabs.iter().flat_map(|c| addresses(&c.root)).collect();
+    let all: Vec<String> = p.all_tabs().flat_map(|c| addresses(&c.root)).collect();
     json!({
         "id": p.id,
         "index": index + 1,
@@ -1022,7 +1058,12 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
         "branch": branch,
         "active": m.active.as_deref() == Some(&p.id),
         "status": m.rollup(&all),
+        "selection": match shown {
+            Some(g) => json!({ "group": g.id }),
+            None => json!("top"),
+        },
         "tabs": tabs,
+        "groups": groups,
     })
 }
 
@@ -1791,6 +1832,40 @@ mod tests {
         assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
         assert!(!m.rename_tab_group("g1", "x"));
         assert!(!m.move_tab_group("g1", 1));
+    }
+
+    #[test]
+    fn space_json_shows_the_selected_container_and_every_group() {
+        let mut m = grouped_model();
+        let json = |m: &Model| space_json(m, m.space("s1").unwrap(), 0, None, "/home");
+        fn ids(v: &Value) -> Vec<&str> { v["tabs"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect() }
+        // The group is selected: its tabs are the space's tabs.
+        let v = json(&m);
+        assert_eq!(v["selection"], json!({ "group": "g1" }));
+        assert_eq!(ids(&v), ["c3", "c4"]);
+        assert_eq!(v["tabs"][0]["group"], "g1");
+        assert_eq!(v["tabs"][1]["active"], true, "the group's active tab is the shown one");
+        assert_eq!(v["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(v["groups"][0]["id"], "g1");
+        assert_eq!(v["groups"][0]["name"], "backend");
+        assert_eq!(v["groups"][0]["named"], true);
+        assert_eq!(v["groups"][0]["active"], true);
+        assert_eq!(v["groups"][0]["tabs"][0]["index"], 1, "a group's tabs count from one");
+        // Back to the workspace: its own tabs render, the group waits in `groups`.
+        m.select_workspace("s1");
+        let v = json(&m);
+        assert_eq!(v["selection"], json!("top"));
+        assert_eq!(ids(&v), ["c1", "c2"]);
+        assert!(v["tabs"][0]["group"].is_null());
+        assert_eq!(v["groups"][0]["active"], false);
+        assert_eq!(v["groups"][0]["tabs"].as_array().unwrap().len(), 2, "a group keeps its tabs while hidden");
+        // An unnamed group is called by its place, like an unnamed tab.
+        m.new_tab_group("s1", "");
+        let v = json(&m);
+        let last = v["groups"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["name"], "2");
+        assert_eq!(last["named"], false);
+        assert_eq!(last["tabs"].as_array().unwrap().len(), 0);
     }
 
     #[test]

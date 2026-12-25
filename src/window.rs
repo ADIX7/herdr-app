@@ -466,7 +466,9 @@ pub fn follow_notification_clicks(cx: &mut App) {
 
 enum LaunchTarget {
     Space { name: String, tab_name: String },
-    Tab { name: String },
+    /// `group`: the tab-group the tab lands in; None the shown container,
+    /// `Some("")` the space's top level.
+    Tab { name: String, group: Option<String> },
     Split { target: String, axis: Axis },
 }
 
@@ -1014,8 +1016,8 @@ impl AppWindow {
             agents_working: agents.iter().filter(|a| a.word.as_deref() == Some("working")).count(),
             agents: agents.iter().map(|a| a.app.clone()).collect(),
             spaces: m.spaces.len(),
-            tabs: m.spaces.iter().map(|p| p.tabs.len()).sum(),
-            terminals: m.spaces.iter().flat_map(|p| &p.tabs).map(|c| model::addresses(&c.root).len()).sum(),
+            tabs: m.tabs().count(),
+            terminals: m.all_addresses().len(),
             layout: self.layout_name.clone(),
             mods: self.visible().1.into_iter().map(|(_, i)| i.name).collect(),
             theme: settings::get().theme.clone(),
@@ -1927,7 +1929,7 @@ impl AppWindow {
         }
         // Mod blocks too, so `pane.go` goes back to a mod it came from.
         self.pane_history.retain(|id| {
-            self.copies.contains_key(id) || self.model.spaces.iter().any(|s| s.tabs.iter().any(|t| t.root.find(id).is_some()))
+            self.copies.contains_key(id) || self.model.spaces.iter().any(|s| s.all_tabs().any(|t| t.root.find(id).is_some()))
         });
         if let Some(id) = self.focused_block.as_ref().or(model_pane.as_ref()) {
             remember_pane(&mut self.pane_history, id);
@@ -2236,7 +2238,13 @@ impl AppWindow {
         let mut agents = Vec::new();
         let mut panes = Vec::new();
         for pr in &m.spaces {
-            for (ci, ctx) in pr.tabs.iter().enumerate() {
+            // Every tab, each at its place in its own container: top-level first,
+            // then each tab-group's.
+            let mut tabs: Vec<(usize, &model::Tab)> = pr.tabs.iter().enumerate().collect();
+            for g in &pr.groups {
+                tabs.extend(g.tabs.iter().enumerate());
+            }
+            for (ci, ctx) in tabs {
                 for p in ctx.root.panes() {
                     let focused = m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str());
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
@@ -2307,7 +2315,7 @@ impl AppWindow {
         let mut want: HashMap<String, String> = HashMap::new();
         for p in &m.spaces {
             let name = m.space_name(p, &home);
-            for c in &p.tabs {
+            for c in p.all_tabs() {
                 for a in model::addresses(&c.root) {
                     want.insert(a, format!("{name} / {}", Model::tab_name(p, c)));
                 }
@@ -3052,11 +3060,17 @@ impl AppWindow {
                 }
                 json!({ "space": space, "tab": tab, "terminal": address })
             }
-            LaunchTarget::Tab { name } => {
+            LaunchTarget::Tab { name, group } => {
                 if !self.model.space(&space).is_some_and(|s| s.machine == machine) {
                     return Err("the target space changed during launch".into());
                 }
-                self.add_new_tab(&space, Tab::new(&tab, &name, &pane, address), focus);
+                if let Some(g) = &group
+                    && !g.is_empty()
+                    && !self.model.space(&space).is_some_and(|p| p.group(g).is_some())
+                {
+                    return Err("the target tab group changed during launch".into());
+                }
+                self.add_new_tab(&space, Tab::new(&tab, &name, &pane, address), focus, group.as_deref());
                 json!({ "space": space, "tab": tab, "terminal": address })
             }
             LaunchTarget::Split { target, axis } => {
@@ -3138,10 +3152,18 @@ impl AppWindow {
     }
 
     /// A tab in a space (default: the shown one), shown at once unless focus is false.
-    fn prepare_tab(&mut self, space: Option<String>, name: &str, folder: Option<String>, argv: Option<Vec<String>>, task: Option<&str>, focus: bool, window: &Window) -> Result<TerminalLaunch, String> {
+    /// `group`: `None` the shown container, `Some("")` the space's top level,
+    /// `Some(id)` that tab-group.
+    fn prepare_tab(&mut self, space: Option<String>, name: &str, folder: Option<String>, argv: Option<Vec<String>>, task: Option<&str>, focus: bool, group: Option<String>, window: &Window) -> Result<TerminalLaunch, String> {
         let space = space.or_else(|| self.model.active_space().map(|p| p.id.clone())).ok_or("no space yet: make one first (space.new)")?;
         if self.model.space(&space).is_none() {
             return Err(format!("no space {space:?}"));
+        }
+        if let Some(g) = &group
+            && !g.is_empty()
+            && !self.model.space(&space).is_some_and(|p| p.group(g).is_some())
+        {
+            return Err(format!("no tab group {g:?} in space {space:?}"));
         }
         let follow = folder.is_none();
         let folder = folder.unwrap_or_else(|| self.folder_for(&space));
@@ -3149,27 +3171,34 @@ impl AppWindow {
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         Ok(TerminalLaunch {
-            target: LaunchTarget::Tab { name: name.trim().to_owned() },
+            target: LaunchTarget::Tab { name: name.trim().to_owned(), group },
             argv: Self::agent_argv(argv, task, on.as_deref()),
             machine: on, space, tab: ctx, pane, focus, cwd: folder, follow, size,
         })
     }
 
-    /// Adds a new tab to its space and shows it, or (focus false) leaves what is shown as it is.
-    fn add_new_tab(&mut self, space: &str, tab: Tab, focus: bool) {
+    /// Adds a new tab to its container and shows it, or (focus false) leaves
+    /// what is shown as it is. `group`: see `prepare_tab`.
+    fn add_new_tab(&mut self, space: &str, tab: Tab, focus: bool, group: Option<&str>) {
         if focus {
-            self.model.add_tab(space, tab);
+            self.model.add_tab_in(space, tab, group);
             self.model.active = Some(space.to_owned());
         } else {
-            self.model.add_tab_unselected(space, tab);
+            self.model.add_tab_unselected_in(space, tab, group);
         }
     }
 
     /// A tab whose only pane is a mod (a file, a board), shown at once unless focus is false.
-    fn new_mod_tab(&mut self, space: Option<String>, name: &str, m: String, props: Value, focus: bool) -> Result<Value, String> {
+    fn new_mod_tab(&mut self, space: Option<String>, name: &str, m: String, props: Value, focus: bool, group: Option<String>) -> Result<Value, String> {
         let space = space.or_else(|| self.model.active_space().map(|p| p.id.clone())).ok_or("no space yet: make one first (space.new)")?;
         if self.model.space(&space).is_none() {
             return Err(format!("no space {space:?}"));
+        }
+        if let Some(g) = &group
+            && !g.is_empty()
+            && !self.model.space(&space).is_some_and(|p| p.group(g).is_some())
+        {
+            return Err(format!("no tab group {g:?} in space {space:?}"));
         }
         if self.view_mod(&m).is_none() {
             return Err(format!("no mod {m:?} in mods/"));
@@ -3177,7 +3206,7 @@ impl AppWindow {
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
         let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
-        self.add_new_tab(&space, Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props })), focus);
+        self.add_new_tab(&space, Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props })), focus, group.as_deref());
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
 
@@ -3545,9 +3574,9 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "tab-group.new" | "tab-group.close" | "tab-group.rename" | "tab-group.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
-            let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
+            let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id)).or_else(|| self.model.space_of_group(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
@@ -3603,7 +3632,7 @@ impl AppWindow {
                 if person && args.get("space").is_none() && self.model.active_space().is_none() {
                     self.prepare_space("", folder, Some(title), argv, task, None, focus, window)
                 } else {
-                    self.prepare_tab(Self::owned(args, "space"), title, folder, argv, task, focus, window)?
+                    self.prepare_tab(Self::owned(args, "space"), title, folder, argv, task, focus, Self::owned(args, "group"), window)?
                 }
             }
             "pane.split" if Self::arg(args, "mod").is_none() => {
@@ -3619,7 +3648,7 @@ impl AppWindow {
                         let title = Self::arg(args, "name")
                             .or_else(|| argv.as_ref()?.first().map(|p| p.rsplit('/').next().unwrap_or(p)))
                             .unwrap_or("shell").to_owned();
-                        self.prepare_tab(None, &title, folder, argv, None, true, window)?
+                        self.prepare_tab(None, &title, folder, argv, None, true, None, window)?
                     }
                 }
             }
@@ -3628,8 +3657,8 @@ impl AppWindow {
         Ok(Some(launch))
     }
 
-    /// Asks the person for a new name (space.rename, tab.rename, pane.rename), then runs it with it.
-    /// The prompt starts with the name someone gave, empty for an automatic one.
+    /// Asks the person for a new name (space.rename, tab.rename, tab-group.rename, pane.rename),
+    /// then runs it with it. The prompt starts with the name someone gave, empty for an automatic one.
     fn ask_name(&mut self, name: &str, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
         if !args.is_object() {
             args = json!({});
@@ -3640,6 +3669,12 @@ impl AppWindow {
                 let current = id.as_deref().and_then(|i| self.model.space(i)).map(|p| p.name.clone());
                 args["id"] = json!(id);
                 ("rename space", "empty: named after its folder", current)
+            }
+            "tab-group.rename" => {
+                let id = Self::owned(&args, "id").or_else(|| self.model.active_space().and_then(|p| p.active_tab_group.clone()));
+                let current = id.as_deref().and_then(|i| self.model.tab_group(i)).map(|g| g.name.clone());
+                args["id"] = json!(id);
+                ("rename tab group", "empty: its number", current)
             }
             "pane.rename" => {
                 let id = Self::owned(&args, "pane").or_else(|| self.model.focused_pane());
@@ -3675,8 +3710,9 @@ impl AppWindow {
                     if !person {
                         return self.fail("space.close ends its terminals: pass confirmed: true");
                     }
-                    let panes: usize = p.tabs.iter().map(|c| c.root.panes().len()).sum();
-                    let detail = format!("{} \u{2014} {} tabs, {} terminals", self.model.space_name(p, &home()), p.tabs.len(), panes);
+                    let all: Vec<_> = p.all_tabs().collect();
+                    let panes: usize = all.iter().map(|c| c.root.panes().len()).sum();
+                    let detail = format!("{} \u{2014} {} tabs, {} terminals", self.model.space_name(p, &home()), all.len(), panes);
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
                 }
@@ -3699,7 +3735,11 @@ impl AppWindow {
                     self.model.spaces.get(i.checked_sub(1)?).map(|p| p.id.clone())
                 });
                 match id.filter(|id| self.model.space(id).is_some()) {
-                    Some(id) => self.model.active = Some(id),
+                    // Showing a space shows its top-level tabs: a group it had
+                    // selected stays remembered until chosen again.
+                    Some(id) => {
+                        self.model.select_workspace(&id);
+                    }
                     None => return self.fail("no such space"),
                 }
             }
@@ -3715,7 +3755,7 @@ impl AppWindow {
                 let Some(focus) = Self::focus(a) else { return self.fail("tab.new focus is true or false") };
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let Some(m) = Self::owned(a, "mod") else { return };
-                let r = self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus);
+                let r = self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus, Self::owned(a, "group"));
                 self.answer(r);
             }
             "tab.close" => {
@@ -3738,8 +3778,19 @@ impl AppWindow {
             }
             "tab.move" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
+                let group = Self::owned(a, "group");
+                if group.is_some() && a.get("by").is_some() {
+                    return self.fail("tab.move: group needs index, not by");
+                }
+                if let Some(g) = &group
+                    && !g.is_empty()
+                    && self.model.tab(&id).is_some()
+                    && self.model.space_of(&id).is_some_and(|p| p.group(g).is_none())
+                {
+                    return self.fail(format!("no tab group {g:?} in the tab's space"));
+                }
                 let moved = match (a.get("index").and_then(Value::as_u64), a.get("by").and_then(Value::as_i64)) {
-                    (Some(i), None) => self.model.move_tab(&id, i as usize),
+                    (Some(i), None) => self.model.move_tab_to(&id, i as usize, group.as_deref()),
                     (None, Some(by)) => self.model.shift_tab(&id, by),
                     _ => return self.fail("tab.move needs index or by"),
                 };
@@ -3782,6 +3833,69 @@ impl AppWindow {
                         self.model.select_tab(&id);
                     }
                 }
+            }
+            // ---- tab groups
+            "tab-group.new" => {
+                let asked = Self::owned(a, "space");
+                let space = asked.clone().or_else(|| self.model.active_space().map(|p| p.id.clone()));
+                let Some(space) = space.filter(|id| self.model.space(id).is_some()) else {
+                    return self.fail(match &asked {
+                        Some(id) => format!("no space {id:?}"),
+                        None => "no space yet: make one first (space.new)".into(),
+                    });
+                };
+                // A tab to adopt must live in the same space: a tab-group holds one space's tabs.
+                let tab = match Self::owned(a, "tab") {
+                    Some(tab) => match self.model.space_of(&tab).filter(|p| p.id == space) {
+                        Some(_) => Some(tab),
+                        None => return self.fail(format!("no tab {tab:?} in space {space:?}")),
+                    },
+                    None => None,
+                };
+                let name = Self::arg(a, "name").unwrap_or_default().trim().to_owned();
+                let Some(id) = self.model.new_tab_group(&space, &name) else {
+                    return self.fail(format!("no space {space:?}"));
+                };
+                if let Some(tab) = tab {
+                    // The new group is empty, so the adopted tab takes its first place.
+                    self.model.move_tab_to(&tab, 1, Some(&id));
+                }
+                // The new group is shown at once, like a new space or tab.
+                self.model.select_group(&id);
+                self.answer(Ok(json!({ "group": id })));
+            }
+            "tab-group.close" => {
+                let shown = || self.model.active_space().and_then(|p| p.active_tab_group.clone());
+                let Some(id) = Self::owned(a, "id").or_else(shown) else { return self.fail("no tab group to close") };
+                let Some(p) = self.model.space_of_group(&id) else { return self.fail(format!("no tab group {id:?}")) };
+                let g = p.group(&id).expect("the space holding the group has it");
+                if a.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                    if !person {
+                        return self.fail("tab-group.close ends its terminals: pass confirmed: true");
+                    }
+                    let all: Vec<_> = g.tabs.iter().collect();
+                    let panes: usize = all.iter().map(|c| c.root.panes().len()).sum();
+                    let detail = format!("{} \u{2014} {} tabs, {} terminals", Model::group_name(p, g), all.len(), panes);
+                    self.confirm("Close tab group?", &detail, "tab-group.close", json!({ "id": id, "confirmed": true }), window, cx);
+                    return;
+                }
+                let (addrs, _) = self.model.remove_tab_group(&id);
+                self.close_terminals(addrs, cx);
+            }
+            "tab-group.rename" => {
+                let shown = || self.model.active_space().and_then(|p| p.active_tab_group.clone());
+                let Some(id) = Self::owned(a, "id").or_else(shown) else { return self.fail("no tab group to rename") };
+                let Some(name) = Self::arg(a, "name") else { return self.fail("tab-group.rename needs name (empty: its number)") };
+                if !self.model.rename_tab_group(&id, name) { return self.fail(format!("no tab group {id:?}")); }
+            }
+            "tab-group.move" => {
+                let (Some(id), Some(i)) = (Self::arg(a, "id"), a.get("index").and_then(Value::as_u64)) else { return self.fail("tab-group.move needs id and index") };
+                if !self.model.move_tab_group(id, i as usize) { return self.fail(format!("no tab group {id:?}")); }
+            }
+            "tab-group.select" => {
+                let shown = || self.model.active_space().and_then(|p| p.active_tab_group.clone());
+                let Some(id) = Self::owned(a, "id").or_else(shown) else { return self.fail("no tab group to select") };
+                if !self.model.select_group(&id) { return self.fail(format!("no tab group {id:?}")); }
             }
             // ---- panes
             "pane.split" => {
@@ -4324,7 +4438,7 @@ impl AppWindow {
         if self.chrome.find(id).is_some() {
             return self.chrome_mut().find_mut(id);
         }
-        self.model.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find_map(|c| c.root.find_mut(id))
+        self.model.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut().chain(p.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()))).find_map(|c| c.root.find_mut(id))
     }
 
     /// The nearest visible pane, also considering focusable mods for `pane.go`.
@@ -4822,15 +4936,32 @@ impl AppWindow {
             .iter()
             .map(|p| {
                 let active = p.active_tab().map(|c| c.id.clone());
-                let tabs: Vec<Value> = p
-                    .tabs
+                // The shown container's tabs are the space's `tabs`; a group's
+                // tabs ride along under `groups`.
+                let shown = p.active_tab_group.as_deref().and_then(|id| p.group(id));
+                let tab = |group: Option<&str>, c: &Tab, active: Option<&str>| {
+                    let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
+                    json!({ "id": c.id, "name": Model::tab_name(p, c), "group": group, "active": active == Some(c.id.as_str()), "settled": c.settled.is_some(), "terminals": terms })
+                };
+                let tabs: Vec<Value> = p.shown_tabs().iter().map(|c| tab(shown.map(|g| g.id.as_str()), c, active.as_deref())).collect();
+                let groups: Vec<Value> = p
+                    .groups
                     .iter()
-                    .map(|c| {
-                        let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
-                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
+                    .map(|g| {
+                        let g_shown = shown.is_some_and(|s| s.id == g.id);
+                        let g_active = g_shown.then(|| g.active_tab().map(|c| c.id.clone())).flatten();
+                        json!({
+                            "id": g.id,
+                            "name": Model::group_name(p, g),
+                            "named": !g.name.is_empty(),
+                            "active": g_shown,
+                            "tabs": g.tabs.iter().map(|c| tab(Some(g.id.as_str()), c, g_active.as_deref())).collect::<Vec<_>>(),
+                        })
                     })
                     .collect();
-                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
+                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id),
+                    "selection": match shown { Some(g) => json!({ "group": g.id }), None => json!("top") },
+                    "tabs": tabs, "groups": groups })
             })
             .collect();
         json!({ "spaces": spaces, "recent": m.recent })
@@ -8866,7 +8997,7 @@ export default class extends View {
         view.update_in(cx, |this, window, cx| {
             this.terms.remove(&pane);
             this.live.insert("t1".into(), json!({"labels":{"herdr.launch":pane},"cols":85,"rows":25}));
-            let mut launch = this.prepare_tab(None, "two", None, None, None, false, window).unwrap();
+            let mut launch = this.prepare_tab(None, "two", None, None, None, false, None, window).unwrap();
             launch.size = Some((93, 27));
             this.start_launch(launch, "tab.new", None, window, cx);
         });
@@ -9648,6 +9779,120 @@ export default class Probe extends View {
                 assert!(out.get("error").is_some(), "{args}: {out}");
                 assert_eq!(order(this), ["t1", "t2", "t3"]);
             }
+        });
+    }
+
+    /// What `tab-group.*` keys, mods and `herdr-custom do` run, end to end:
+    /// minting, adopting a tab, the shown container, and the fallbacks.
+    #[test]
+    fn tab_group_commands_run() {
+        in_own_process("tab_group_commands");
+    }
+
+    #[gpui::test]
+    fn tab_group_commands(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use super::{Content, Node};
+        if !running_alone("tab_group_commands") { return; }
+        fn ids<'a>(tabs: &'a [super::Tab]) -> Vec<&'a str> { tabs.iter().map(|c| c.id.as_str()).collect() }
+        let (view, cx) = open_window(cx, "board", "", json!({
+            "id": "context", "type": "block", "content": { "tab": "active" }
+        }));
+        view.update_in(cx, |this, window, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            // Mod tabs only: no terminals, so closing tabs never touches a core.
+            let mod_tab = |id: &str, pane: &str| super::Tab::with_pane(id, "", Node::block(pane, Content::Mod { name: "board".into(), props: json!({}) }));
+            this.model.add_space("s1", "one", "", mod_tab("t1", "p1"));
+            this.model.add_tab_unselected("s1", mod_tab("t2", "p2"));
+            this.sync(window, cx);
+
+            // tab-group.new mints a tg id and shows the empty group at once.
+            let out = this.run_as("tab-group.new", json!({ "name": "backend" }), false, window, cx);
+            let g1 = out["group"].as_str().unwrap().to_owned();
+            assert!(g1.starts_with("tg"), "{out}");
+            assert_eq!(this.model.space("s1").unwrap().active_tab_group.as_deref(), Some(g1.as_str()));
+            assert_eq!(this.model.active_space().map(|p| p.id.as_str()), Some("s1"));
+            assert!(this.model.space("s1").unwrap().shown_tabs().is_empty(), "an empty group shows no tabs");
+
+            // tab.new defaults to the shown container: the new group.
+            let made = this.run_as("tab.new", json!({ "space": "s1", "mod": "board" }), false, window, cx);
+            assert!(made.get("error").is_none(), "{made}");
+            let first = made["tab"].as_str().unwrap().to_owned();
+            assert_eq!(ids(&this.model.tab_group(&g1).unwrap().tabs), [first.as_str()]);
+            assert_eq!(this.model.space("s1").unwrap().tabs.len(), 2, "the top level is untouched");
+
+            // group "" forces the top level and shows it.
+            let top = this.run_as("tab.new", json!({ "space": "s1", "mod": "board", "group": "" }), false, window, cx);
+            assert!(top.get("error").is_none(), "{top}");
+            let topmade = top["tab"].as_str().unwrap().to_owned();
+            assert_eq!(this.model.space("s1").unwrap().active_tab_group, None);
+            assert_eq!(this.model.space("s1").unwrap().tabs.len(), 3);
+            // An unknown group is refused before anything is made.
+            let bad = this.run_as("tab.new", json!({ "space": "s1", "mod": "board", "group": "tg-nope" }), false, window, cx);
+            assert!(bad["error"].as_str().unwrap().contains("no tab group"), "{bad}");
+            assert_eq!(this.model.space("s1").unwrap().tabs.len(), 3);
+
+            // tab-group.select shows the group; space.select shows the workspace again.
+            assert_eq!(this.run_as("tab-group.select", json!({ "id": g1.clone() }), false, window, cx), json!({ "ok": true }));
+            assert_eq!(this.model.active_tab().map(|c| c.id.as_str()), Some(first.as_str()));
+            assert_eq!(this.run_as("space.select", json!({ "id": "s1" }), false, window, cx), json!({ "ok": true }));
+            assert_eq!(this.model.space("s1").unwrap().active_tab_group, None, "space.select shows the top level");
+            assert_eq!(this.model.active_tab().map(|c| c.id.as_str()), Some(topmade.as_str()));
+            assert!(this.run_as("tab-group.select", json!({}), false, window, cx).get("error").is_some(), "nothing shown to select");
+
+            // tab.move {group} moves a tab across containers; only inside its space.
+            assert!(this.run_as("tab.move", json!({ "id": "t1", "index": 1, "group": g1.clone() }), false, window, cx).get("error").is_none());
+            assert_eq!(ids(&this.model.tab_group(&g1).unwrap().tabs), ["t1", first.as_str()]);
+            this.model.add_space("s2", "two", "", mod_tab("t9", "p9"));
+            let cross = this.run_as("tab.move", json!({ "id": "t9", "index": 1, "group": g1.clone() }), false, window, cx);
+            assert!(cross["error"].as_str().unwrap().contains("no tab group"), "{cross}");
+            let both = this.run_as("tab.move", json!({ "id": "t2", "by": 1, "group": g1.clone() }), false, window, cx);
+            assert!(both.get("error").is_some(), "{both}");
+
+            // tab.rename and tab.close resolve tabs in groups.
+            assert_eq!(this.run_as("tab.rename", json!({ "id": "t1", "name": "first" }), false, window, cx), json!({ "ok": true }));
+            assert_eq!(this.model.tab("t1").unwrap().name, "first");
+            assert_eq!(this.run_as("tab.close", json!({ "id": first.clone() }), false, window, cx), json!({ "ok": true }));
+            assert_eq!(ids(&this.model.tab_group(&g1).unwrap().tabs), ["t1"]);
+
+            // tab-group.rename trims; an unnamed group is called by its place.
+            assert_eq!(this.run_as("tab-group.rename", json!({ "id": g1.clone(), "name": "  backend  " }), false, window, cx), json!({ "ok": true }));
+            assert_eq!(this.model.tab_group(&g1).unwrap().name, "backend");
+            let second = this.run_as("tab-group.new", json!({ "space": "s1" }), false, window, cx);
+            let g2 = second["group"].as_str().unwrap().to_owned();
+            let world = this.world();
+            assert_eq!(world["spaces"][0]["groups"][1]["name"], "2", "an unnamed group is called by its place");
+            assert_eq!(world["spaces"][0]["groups"][1]["named"], false);
+            assert_eq!(world["spaces"][0]["selection"], json!({ "group": g2 }), "the newest group is shown");
+
+            // tab-group.move reorders groups within the space, never tabs.
+            assert_eq!(this.run_as("tab-group.move", json!({ "id": g2.clone(), "index": 1 }), false, window, cx), json!({ "ok": true }));
+            assert_eq!(this.model.space("s1").unwrap().groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), [g2.as_str(), g1.as_str()]);
+            assert!(this.run_as("tab-group.move", json!({ "id": "tg-nope", "index": 1 }), false, window, cx).get("error").is_some());
+
+            // tab-group.new {tab} adopts an existing tab of the same space.
+            let adopted = this.run_as("tab-group.new", json!({ "space": "s1", "tab": "t2" }), false, window, cx);
+            let g3 = adopted["group"].as_str().unwrap().to_owned();
+            assert_eq!(ids(&this.model.tab_group(&g3).unwrap().tabs), ["t2"]);
+            assert_eq!(this.model.space("s1").unwrap().active_tab_group.as_deref(), Some(g3.as_str()), "the new group is shown at once");
+            let groups = this.model.space("s1").unwrap().groups.len();
+            let refuse = this.run_as("tab-group.new", json!({ "space": "s1", "tab": "t9" }), false, window, cx);
+            assert!(refuse["error"].as_str().unwrap().contains("no tab"), "{refuse}");
+            assert_eq!(this.model.space("s1").unwrap().groups.len(), groups, "a refused adoption makes nothing");
+
+            // tab-group.close asks unless confirmed, and falls back when its
+            // group was the shown one.
+            let asks = this.run_as("tab-group.close", json!({ "id": g3.clone() }), false, window, cx);
+            assert!(asks["error"].as_str().unwrap().contains("confirmed"), "{asks}");
+            assert_eq!(this.run_as("tab-group.close", json!({ "id": g3.clone(), "confirmed": true }), false, window, cx), json!({ "ok": true }));
+            assert!(this.model.tab_group(&g3).is_none());
+            assert_eq!(this.model.space("s1").unwrap().active_tab_group, None, "the workspace shows again");
+            assert_eq!(this.run_as("tab-group.close", json!({ "id": g1.clone(), "confirmed": true }), false, window, cx), json!({ "ok": true }));
+            assert!(this.run_as("tab-group.close", json!({ "id": "tg-nope", "confirmed": true }), false, window, cx).get("error").is_some());
+
+            // A person renaming without a name is asked, with the group's name to edit.
+            this.run("tab-group.rename", json!({ "id": g2.clone() }), window, cx);
+            assert_eq!(this.overlays.iter().filter(|o| o.id == "rename").count(), 1, "a person is asked");
         });
     }
 

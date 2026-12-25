@@ -56,6 +56,25 @@ herdr-app do agent.select --index 3
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
 
+A space can hold **tab-groups**: sub-workspaces of tabs, never nested deeper.
+Only one container per space shows at a time — the space's top-level tabs, or
+one tab-group; each remembers its own selected tab. `ls` lists the shown
+container's tabs under `tabs` (`selection` says which container is shown) and
+the space's groups under `groups`.
+
+```sh
+herdr-app do tab-group.new --name backend --tab t12    # adopt a tab; the new group shows at once
+herdr-app do tab.new --name "deploy" --group tg34      # a tab in a group
+herdr-app do tab.move --id t12 --index 1 --group ""    # back to the space's top level
+herdr-app do tab-group.select --id tg34                # show that group's tabs only
+herdr-app do tab-group.close --id tg34 --confirmed true
+```
+
+`tab-group.new` mints the group; a name it isn't given is its place (1, 2, …).
+`tab`, `space` and `group` arguments take IDs; a `tab` adopted by `tab-group.new`
+must be in the same space. `tab.close`, `tab.rename` and `tab.select` work on
+group tabs like any other.
+
 For a remote space:
 
 ```sh
@@ -78,7 +97,7 @@ and `hc file ... --on vps ...` for remote work, not your local file tools.
 
 `do` accepts `--key value` arguments (JSON for arrays/objects) or one JSON
 object. Unknown argument names fail and list valid names. Target IDs (`id`,
-`pane`, `space`, `target`, `terminal`) must be strings; other non-null types fail before
+`pane`, `space`, `target`, `terminal`, `tab`, `group`) must be strings; other non-null types fail before
 the current-target default can apply. Null keeps its omitted-argument meaning.
 Use `commands` to confirm the command's exact shape:
 

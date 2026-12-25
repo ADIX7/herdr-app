@@ -58,13 +58,19 @@ export function playSound(sound: string): null;
  * Mod props are stored as given, never machine-qualified. Most commands apply right after
  * the call returns; terminal.keep/park finish in the background and toast on failure.
  * A rename without a name is asked for;
- * "" gives the space or tab Herdr's automatic name again. The main ones:
+ * "" gives the space, tab or tab-group Herdr's automatic name again. The main ones:
  * Spaces: space.new {name?, folder?, tab?, argv?, task?, machine?, focus?}, space.close {id?}, space.rename {id?, name},
  *   space.move {id, index}, space.select {index | id}, space.next, space.prev.
- * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?} (argv: an agent, task: its first message)
- *   or {name?, space?, mod, props?, focus?} (a tab whose only pane is a mod),
- *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping), tab.select {index | id},
+ * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?, group?} (argv: an agent, task: its first message;
+ *   group: "" the space's top level, a tab-group id that group, default the shown container)
+ *   or {name?, space?, mod, props?, focus?, group?} (a tab whose only pane is a mod),
+ *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by, group?} (by: -1 left, 1 right, wrapping;
+ *   group moves it to another container and needs index), tab.select {index | id},
  *   tab.next, tab.prev.
+ * Tab-groups (a sub-workspace of tabs inside one space, never recursive):
+ *   tab-group.new {name?, space?, tab?} (tab: an existing tab's id to move in), tab-group.close {id?, confirmed?},
+ *   tab-group.rename {id?, name}, tab-group.move {id, index} (groups only, never tabs),
+ *   tab-group.select {id?} (shows its tabs only; the space's top-level tabs come back with space.select).
  * New spaces and tabs take focus by default. Boolean focus: false keeps the shown
  * space, selected tab and keyboard focus; background tabs are appended in creation order.
  * With no space shown, a new space is shown even with focus: false.
@@ -103,19 +109,24 @@ export function run(name: string, args?: Record<string, unknown>): null;
 
 export type Status = "working" | "blocked" | "done" | "idle";
 
-/** A named piece of work in a space: shared through that machine's core doc.
+/** A tab-group's id: a sub-workspace of tabs inside one space, minted like spaces and tabs. */
+export type TabGroupId = string;
+
+/** A named piece of work in a space or a tab-group: shared through that machine's core doc.
  * Remote space/tab/pane ids have a machine/ prefix; labels on that machine omit it.
  * Selection, focus, zoom and settled state belong to this screen only. */
 export interface TabInfo {
   id: string;
-  /** Position in its space, from 1. */
+  /** Position in its container (the space's top level or its tab-group), from 1. */
   index: number;
   /** Its name, or its position ("2") when nobody named it. */
   name: string;
   /** Someone named it (tab.rename, tab.new {name}). */
   named: boolean;
-  /** The one its space shows. */
+  /** The one its container shows. */
   active: boolean;
+  /** The tab-group holding it, null for the space's top-level tabs. */
+  group: TabGroupId | null;
   /** Most urgent agent status in it, or null. */
   status: Status | null;
   panes: number;
@@ -129,6 +140,23 @@ export interface TabInfo {
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
   working_since: number | null;
+}
+
+/** A sub-workspace of tabs inside a space: its own tabs, with the one it was on
+ *  remembered while another container of the space is shown. Tab-groups are not
+ *  recursive: a tab-group holds tabs, never other tab-groups. */
+export interface TabGroupInfo {
+  id: TabGroupId;
+  /** Position in its space, from 1. */
+  index: number;
+  /** Its name, or its position ("2") when nobody named it. */
+  name: string;
+  /** Someone named it (tab-group.rename, tab-group.new {name}). */
+  named: boolean;
+  /** The shown tab-group: only its tabs are in SpaceInfo.tabs. */
+  active: boolean;
+  /** Its tabs, in order. */
+  tabs: TabInfo[];
 }
 
 export interface SpaceInfo {
@@ -149,7 +177,13 @@ export interface SpaceInfo {
   active: boolean;
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
+  /** Which container's tabs `tabs` holds: "top", or the shown tab-group. */
+  selection: "top" | { group: TabGroupId };
+  /** The shown container's tabs only: the space's top-level tabs, or the shown
+   *  tab-group's (see `selection`). Every tab of every group is in `groups`. */
   tabs: TabInfo[];
+  /** The space's tab-groups, in order, each with its tabs. */
+  groups: TabGroupInfo[];
 }
 
 /** Machines' layout documents on this connection. Null names this computer.
