@@ -8,7 +8,6 @@
 //! Then the main window opens.
 
 use crate::hc::{Core, Mismatch};
-use crate::mods::Request;
 use crate::settings::{self, color as c};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -70,11 +69,10 @@ enum State {
 pub struct Setup {
     need: Need,
     state: State,
-    requests: Option<async_channel::Receiver<Request>>,
     icon: Arc<Image>,
 }
 
-pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
+pub fn open(need: Need, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("Herdr".into()), ..Default::default() }),
@@ -82,7 +80,7 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
         ..Default::default()
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
-    cx.open_window(options, |_, cx| cx.new(|_| Setup { need, state: State::Ready, requests: Some(requests), icon }))
+    cx.open_window(options, |_, cx| cx.new(|_| Setup { need, state: State::Ready, icon }))
         .expect("cannot open the Herdr window");
     cx.activate(true);
 }
@@ -105,22 +103,9 @@ impl Setup {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok((Ok(core), warning)) => {
-                        let Some(requests) = this.requests.take() else { return; };
+                        // The core is fixed: the start screen picks the workspaces.
                         window.remove_window();
-                        crate::open_main(core, requests, cx);
-                        if let Some(error) = warning {
-                            crate::mods::request(Request::OpenOverlay {
-                                id: crate::mods::new_overlay_id(),
-                                spec: serde_json::json!({
-                                    "kind": "toast",
-                                    "notification": {
-                                        "title": "Core choice could not be saved",
-                                        "body": format!("Herdr is using the selected core for this launch. {error}"),
-                                        "level": "warning",
-                                    }
-                                }),
-                            });
-                        }
+                        crate::home::open(core, warning, cx);
                         return;
                     }
                     Ok((Err(need), warning)) => {

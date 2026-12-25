@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
@@ -564,8 +563,6 @@ pub enum Request {
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
 
-static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
-
 thread_local! {
     static FINAL_KILLS: RefCell<Option<(std::sync::Arc<crate::hc::Core>, std::time::Instant)>> = const { RefCell::new(None) };
 }
@@ -704,14 +701,10 @@ fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread
     (tx, worker)
 }
 
-pub fn request_sender() -> Option<async_channel::Sender<Request>> {
-    REQUESTS.get().cloned()
-}
-
 pub fn request(r: Request) {
-    if let Some(tx) = REQUESTS.get() {
-        let _ = tx.try_send(r);
-    }
+    // Mods don't say which window they belong to: the most-recently-focused
+    // one takes it (the same window `herdr-custom do` reaches).
+    crate::registry::dispatch(r);
 }
 
 thread_local! {
@@ -1762,16 +1755,16 @@ pub fn install_check_policy() {
     install_policy();
 }
 
-/// What mods may touch, and the `herdr` module they import.
-pub fn install_policy() -> async_channel::Receiver<Request> {
+/// What mods may touch, and the `herdr` module they import. Every window's
+/// copies get a policy of their own when they load ([`prepare_load`]); this is
+/// the default before the first one. Requests from mods go to the
+/// most-recently-focused window (`crate::registry`).
+pub fn install_policy() {
     herdr_shell::policy::update_default(|p| {
         p.with_capabilities(capabilities())
             .with_host_module(module(Instance { name: String::new(), props: Value::Null }, 0))
             .expect("herdr module is valid")
     });
-    let (tx, rx) = async_channel::unbounded();
-    let _ = REQUESTS.set(tx);
-    rx
 }
 
 /// Gives the next mod copy to load a policy of its own: its `herdr` module

@@ -1,8 +1,8 @@
-//! `herdr-app do <command> [--arg value ... | json]`, `herdr-app ls`, `herdr-app commands`
-//! and `herdr-app status`: drive a running window from a shell (agents, tests)
-//! over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line each way.
+//! `herdr-custom do <command> [--arg value ... | json]`, `herdr-custom ls`, `herdr-custom commands`
+//! and `herdr-custom status`: drive a running window from a shell (agents, tests)
+//! over `$HERDR_CUSTOM_HOME/herdr-custom.sock`, one JSON line each way.
 
-use crate::mods::{self, Request};
+use crate::mods;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -28,14 +28,17 @@ fn reply_timeout(cmd: &Value) -> Duration {
 }
 
 fn socket() -> PathBuf {
-    mods::app_dir().join("herdr-app.sock")
+    mods::app_dir().join("herdr-custom.sock")
 }
 
-/// Serves the socket for this window. A live socket means another window owns this home.
-pub fn listen(tx: async_channel::Sender<Request>) {
+/// Serves the socket for this process: one socket, every window of it. A
+/// live socket means another process owns this home. Requests go to a window
+/// through [`crate::registry`]: `do`/`ls`/`status` to the most-recently-focused
+/// one, `raise` to the window it names (default: focused).
+pub fn listen() {
     let path = socket();
     if UnixStream::connect(&path).is_ok() {
-        tracing::warn!("another Herdr is serving {}; `herdr-app do` goes there", path.display());
+        tracing::warn!("another Herdr is serving {}; `herdr-custom do` goes there", path.display());
         return;
     }
     let _ = std::fs::remove_file(&path);
@@ -43,15 +46,14 @@ pub fn listen(tx: async_channel::Sender<Request>) {
         Ok(l) => l,
         Err(e) => return tracing::warn!("cannot serve {}: {e}", path.display()),
     };
-    let _ = std::thread::Builder::new().name("herdr-app-control".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("herdr-custom-control".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
-            let tx = tx.clone();
-            std::thread::spawn(move || serve(stream, tx));
+            std::thread::spawn(move || serve(stream));
         }
     });
 }
 
-fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
+fn serve(stream: UnixStream) {
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return;
@@ -60,28 +62,12 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
         Ok(cmd) => {
             let timeout = reply_timeout(&cmd);
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-            let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
+            crate::registry::control(cmd, reply_tx);
             reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))
         }
         Err(e) => json!({ "error": format!("bad request: {e}") }),
     };
     let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
-}
-
-/// One Herdr per home: a second launch brings the running window to the
-/// front and quits. True when one is running (even one too busy to answer:
-/// a second window would ring every alert twice).
-pub fn raise_running() -> bool {
-    raise_running_at(&socket())
-}
-
-fn raise_running_at(path: &std::path::Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(path) else { return false };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    if stream.write_all(format!("{}\n", json!({ "raise": true })).as_bytes()).is_ok() {
-        let _ = BufReader::new(&stream).read_line(&mut String::new());
-    }
-    true
 }
 
 /// The client side; returns the process exit code.
@@ -109,7 +95,7 @@ pub fn client(args: &[String]) -> i32 {
             Ok(a) => json!({ "do": command, "args": a }),
             Err(e) => return fail(&e),
         },
-        _ => return fail("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]"),
+        _ => return fail("usage: herdr-custom ls | herdr-custom commands | herdr-custom status | herdr-custom shot [file.png] | herdr-custom do <command> [--arg value ... | json]"),
     };
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
@@ -192,7 +178,7 @@ pub fn save_shot<C: gpui::AppContext>(
 }
 
 fn fail(message: &str) -> i32 {
-    eprintln!("herdr-app: {message}");
+    eprintln!("herdr-custom: {message}");
     2
 }
 
@@ -204,26 +190,5 @@ mod tests {
     fn flag_values_that_parse_as_json_are_json() {
         let args: Vec<String> = ["--name", "eng-123", "--focus", "false", "--argv", r#"["claude"]"#].map(String::from).into();
         assert_eq!(parse_args(&args).unwrap(), json!({ "name": "eng-123", "focus": false, "argv": ["claude"] }));
-    }
-
-    #[test]
-    fn a_second_launch_raises_the_running_window() {
-        let dir = std::env::temp_dir().join(format!("herdr-app-raise-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("herdr-app.sock");
-        // Nothing running: this launch opens its own window.
-        assert!(!raise_running_at(&path));
-        // One running: it gets asked to come to the front.
-        let listener = UnixListener::bind(&path).unwrap();
-        let asked = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            (&stream).write_all(b"{\"ok\":true}\n").unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
-        });
-        assert!(raise_running_at(&path));
-        assert_eq!(asked.join().unwrap(), json!({ "raise": true }));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

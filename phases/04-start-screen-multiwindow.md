@@ -2,18 +2,18 @@
 
 ## Start screen (`src/home.rs`, modeled on `src/setup.rs`)
 
-- [ ] Bare launch → core check → `home::open(...)` instead of `open_main`.
+- [x] Bare launch → core check → `home::open(...)` instead of `open_main`.
       `setup.rs` core-repair flow unchanged; on success, hand off to home.
-- [ ] Fetch existing workspaces off the UI thread via `mirror_sync::round` (read) and
+- [x] Fetch existing workspaces off the UI thread via `mirror_sync::round` (read) and
       decode `mirror::Document`; list **all** workspaces (name, folder, machine,
       tab/group counts). "No documents yet / machine offline" is an empty-but-usable
       state, not an error.
-- [ ] Multi-select: checkboxes, **Select all** toggle, **New workspace** form.
-- [ ] **Connect** (disabled with no selection) opens one window with
+- [x] Multi-select: checkboxes, **Select all** toggle, **New workspace** form.
+- [x] **Connect** (disabled with no selection) opens one window with
       `hosted = Only(selected)` (or `All` if Select all) and the first selected
       workspace active. **New workspace** creates it via `space.new` and hosts it
       (plus any checked existing ones). Quit closes the start screen with no window.
-- [ ] Remove the `control::raise_running()` single-instance gate for bare launches.
+- [x] Remove the `control::raise_running()` single-instance gate for bare launches.
       A second launch opens a second start screen; windows are independent.
 
 ## Per-window hosting
@@ -41,17 +41,23 @@
 
 ## Multi-window plumbing
 
-- [ ] Today `mods::install_policy()` sets a single global `REQUESTS` `OnceLock` sender and
+- [x] Today `mods::install_policy()` sets a single global `REQUESTS` `OnceLock` sender and
       `control::listen()` refuses a second socket owner, while each `AppWindow` has its
       own `Model`/documents. Change to a small window registry: per-window policy (or a
       registry keyed by window); `control::listen` keeps one socket but dispatches
       `do`/`ls`/`status` to the most-recently-focused registered window and `raise` to a
       specific window id (default: focused).
-- [ ] `window.close` closes only that window; quit only when the last window closes.
+- [x] `window.close` closes only that window; quit only when the last window closes.
       `on_app_quit` already iterates all windows — keep.
-- [ ] `place.rs` currently keeps one global `window.json`; make placement per-window
+- [x] `place.rs` currently keeps one global `window.json`; make placement per-window
       (e.g. `window-<id>.json`, falling back to the legacy file).
-- [ ] Risk to resolve during implementation: mods' `ShellRuntime` and
+- [x] Risk to resolve during implementation: mods' `ShellRuntime` and
       `mods::finish_shared()` are process-global; verify two `AppWindow`s can coexist.
       If the global runtime blocks it, fall back to one runtime shared by both windows
       with per-window `Model` (documents already sync per window).
+
+      Resolved (phase 4b): two `AppWindow`s coexist — each keeps its own `ShellRuntime`
+      (tested by `two_windows_coexist_in_one_process`), and `finish_shared()` stays
+      process-global by design (`shared.json` is shared app state). The snapshot mods
+      read is process-wide (last publish wins), so a window publishes on focus gain —
+      matching where `do`/`ls`/`status` and mods' requests are routed.

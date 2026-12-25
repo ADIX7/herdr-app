@@ -7,9 +7,12 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
 
+// Every tab of a space: its shown container's, then each tab-group's.
+const allTabs = (s) => [...(s.tabs ?? []), ...(s.groups ?? []).flatMap((g) => g.tabs ?? [])];
+
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
-  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  const tabs = new Set(allTabs(s).map((c) => c.id));
   return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 

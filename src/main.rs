@@ -9,6 +9,7 @@ mod control;
 mod core_bin;
 mod files;
 mod hc;
+mod home;
 mod keys;
 mod layout;
 mod layout_sync;
@@ -28,6 +29,7 @@ mod mod_files;
 mod process_cwd;
 mod programs;
 mod remote_shell;
+mod registry;
 mod settings;
 mod setup;
 mod sound;
@@ -46,25 +48,25 @@ mod wsl;
 use gpui::*;
 
 const HELP: &str = "\
-herdr-app: the Herdr desktop app. With no arguments it opens the window.
+herdr-custom: the Herdr desktop app. With no arguments it opens the start screen.
 
 Usage:
-  herdr-app                        open the window
-  herdr-app ls                     spaces, their tabs and terminals, in the open window
-  herdr-app do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
-  herdr-app feedback <text>        draft feedback for the person to review and send
-  herdr-app commands               every command, its arguments, what it does
-  herdr-app status                 what the window shows, and any errors
-  herdr-app shot [file.png]        save the current window frame (default: herdr-shot.png)
-  herdr-app check <mod folder>     load a mod once and report what's wrong
-  herdr-app --skill                Agent Skill: driving the window, and where hc fits
-  herdr-app --version
+  herdr-custom                        open the start screen: pick the workspaces a window shows
+  herdr-custom ls                     spaces, their tabs and terminals, in the open window
+  herdr-custom do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
+  herdr-custom feedback <text>        draft feedback for the person to review and send
+  herdr-custom commands               every command, its arguments, what it does
+  herdr-custom status                 what the window shows, and any errors
+  herdr-custom shot [file.png]        save the current window frame (default: herdr-shot.png)
+  herdr-custom check <mod folder>     load a mod once and report what's wrong
+  herdr-custom --skill                Agent Skill: driving the window, and where hc fits
+  herdr-custom --version
 
 The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
-Home: ~/.config/herdr-app (HERDR_APP_HOME picks another).
+Home: ~/.config/herdr-custom (HERDR_CUSTOM_HOME picks another).
 ";
 
 /// The folder tests put their scratch data in: `HERDR_TEST_TMPDIR` if set, else /var/tmp.
@@ -73,7 +75,7 @@ fn test_tmp() -> std::path::PathBuf {
     std::env::var_os("HERDR_TEST_TMPDIR").map_or_else(|| "/var/tmp".into(), Into::into)
 }
 
-/// A Windows window app has no console: answers to `herdr-app ls` and the
+/// A Windows window app has no console: answers to `herdr-custom ls` and the
 /// like go to the terminal it was started from. Output already piped (agents,
 /// scripts) keeps its pipes.
 #[cfg(windows)]
@@ -112,10 +114,10 @@ fn main() {
     if args.len() > 1 {
         attach_console();
     }
-    // `herdr-app check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
+    // `herdr-custom check <mod>` / `herdr-custom types <mod>`: gpui-shell's own checker, with Herdr's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
         if args[1] == "check" && let Err(error) = prepare_wsl_check() {
-            eprintln!("herdr-app check: {error}");
+            eprintln!("herdr-custom check: {error}");
             std::process::exit(1);
         }
         mods::install_check_policy();
@@ -128,7 +130,7 @@ fn main() {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("herdr-app check: {error:#}");
+                    eprintln!("herdr-custom check: {error:#}");
                     std::process::exit(1);
                 }
             }
@@ -139,16 +141,15 @@ fn main() {
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
         std::process::exit(control::client(&args[1..]));
     }
-    // Anything else from a shell answers in the shell; only a bare launch opens the window.
+    // Anything else from a shell answers in the shell; only a bare launch opens
+    // the start screen. A second launch opens a second one: windows are independent.
     match args.get(1).map(String::as_str) {
-        // Already open on this home: that window comes to the front.
-        None if control::raise_running() => return,
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        Some("-V" | "--version" | "version") => return println!("herdr-app {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version" | "version") => return println!("herdr-custom {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
-            eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
+            eprint!("herdr-custom: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
         }
     }
@@ -157,9 +158,9 @@ fn main() {
     core_bin::fill_path();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("HERDR_APP_LOG")
+            tracing_subscriber::EnvFilter::try_from_env("HERDR_CUSTOM_LOG")
                 // Keep gpui_shell=info for JS console logs (SCRIPT_TARGET = "gpui_shell::script").
-                .unwrap_or_else(|_| "warn,herdr_app=info,herdr_shell=info,gpui_shell=info".into()),
+                .unwrap_or_else(|_| "warn,herdr_custom=info,herdr_shell=info,gpui_shell=info".into()),
         )
         .init();
 
@@ -185,7 +186,7 @@ fn main() {
                 // One that can't serve this app gets the screen that fixes it.
                 Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
                 Err(e) => {
-                    eprintln!("herdr-app: {e:#}");
+                    eprintln!("herdr-custom: {e:#}");
                     Err(setup::Need::connection(e))
                 }
             }
@@ -200,14 +201,14 @@ fn main() {
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
     if let Err(e) = mods::write_workspace() {
-        eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
+        eprintln!("herdr-custom: cannot write {}: {e}", mods::app_dir().display());
     }
 
     gpui_platform::application()
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
         .with_assets(herdr_shell::AppAssets::new(mods::app_dir()).following_links())
         .run(move |cx| {
-            cx.set_app_identity("dev.herdr.app", "Herdr");
+            cx.set_app_identity("dev.herdr.custom", "Herdr");
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 tracing::warn!("bundled fonts not loaded: {e:#}");
@@ -229,7 +230,7 @@ fn main() {
                         let _ = w.update(cx, |this, window, cx| {
                             this.drain_documents(window, cx);
                             this.close_mods_now(deadline, window, cx);
-                            place::save(window, cx);
+                            place::save(window, cx, &this.window_id);
                         });
                     }
                 }
@@ -249,20 +250,32 @@ fn main() {
                     let _ = settings::write_person(&settings::Person { zoom, ..Default::default() });
                 }
             }
-            let requests = mods::install_policy();
-            if let Some(tx) = mods::request_sender() {
-                control::listen(tx);
-            }
+            mods::install_policy();
+            control::listen();
             match core {
-                Ok(core) => open_main(core, requests, cx),
-                Err(need) => setup::open(need, requests, cx),
+                Ok(core) => home::open(core, None, cx),
+                Err(need) => setup::open(need, cx),
             }
         });
 }
 
+/// What a new window opens with: the start screen's choices for it.
+pub struct Launch {
+    /// This window's id: its files live under `windows/<id>/`, its place in
+    /// `window-<id>.json`.
+    pub window_id: String,
+    /// Which spaces it hosts.
+    pub hosted: crate::mirror::Hosted,
+    /// The view to restore when the first document arrives.
+    pub view: Option<crate::mirror::View>,
+    /// A command to run once the window is up (the start screen's new
+    /// workspace): `(name, args)`.
+    pub start_command: Option<(String, serde_json::Value)>,
+}
+
 /// The main window, on a connected core.
-pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
-            let (window_bounds, display_id) = place::initial(cx);
+pub fn open_main(core: std::sync::Arc<hc::Core>, launch: Launch, cx: &mut App) {
+            let (window_bounds, display_id) = place::initial(&launch.window_id, cx);
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
                 display_id,
@@ -280,10 +293,10 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 // it to 20x20; turning it on later (a "system" layout) is fine.
                 window_decorations: Some(WindowDecorations::Client),
                 // Herdr Dev and other side-by-side builds get their own dock icon.
-                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
+                app_id: Some(std::env::var("HERDR_CUSTOM_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-custom".into())),
                 ..Default::default()
             };
-            cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
+            cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, launch, window, cx)))
                 .expect("cannot open the Herdr window");
             cx.activate(true);
 }

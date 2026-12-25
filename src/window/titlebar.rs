@@ -211,7 +211,7 @@ impl AppWindow {
             "window.close" => {
                 self.drain_documents(window, cx);
                 self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
-                crate::place::save(window, cx);
+                crate::place::save(window, cx, &self.window_id);
                 window.remove_window();
             }
             "window.minimize" => window.minimize_window(),

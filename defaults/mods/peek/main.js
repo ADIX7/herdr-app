@@ -8,6 +8,9 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, spaces, run, theme, props, closeOverlay } from "herdr";
 
+// Every tab of a space: its shown container's, then each tab-group's.
+const allTabs = (s) => [...(s.tabs ?? []), ...(s.groups ?? []).flatMap((g) => g.tabs ?? [])];
+
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 // The icon from the app's program table: a one-color glyph or a picture.
 function icon(p, size, color) {
@@ -43,7 +46,7 @@ export default class Peek extends View {
     while (parent && !seen.has(parent)) {
       seen.add(parent);
       const tab = allPanes.find((p) => p.terminal === parent)?.tab;
-      const space = there.find((s) => s.tabs.some((c) => c.id === tab));
+      const space = there.find((s) => allTabs(s).some((c) => c.id === tab));
       if (space) return space;
       parent = allTerminals.find((t) => t.address === parent)?.parent;
     }

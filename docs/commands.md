@@ -711,7 +711,7 @@ No arguments.
 
 ## `window.close`
 
-Close the window (on Linux, quits).
+Close this window; the app quits when the last window closes (on Linux).
 
 No arguments.
 

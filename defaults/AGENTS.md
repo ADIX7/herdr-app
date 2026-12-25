@@ -791,6 +791,11 @@ The main ones:
   one it doesn't show yet (from a loaded document) and shows it, `space.detach {id}`
   stops showing one — its terminals keep running either way (unlike `space.close`);
   commands aimed at a space this window doesn't host fail with "not in this window".
+  The subset is picked on the start screen a bare launch opens: check the
+  workspaces to show (or type a new one); Connect opens one window with them, the
+  first checked one active. A second launch opens a second start screen — windows
+  are independent; `window.close` closes one, and the app quits when the last
+  window closes (on Linux).
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?, group?}` (argv: an
   agent to run, task: its first message; group: the container — `""` the space's

@@ -44,6 +44,19 @@ pub struct Brief {
     pub folder: String,
 }
 
+/// What the start screen's list shows of a space: its id as the model spells
+/// it (qualified), its name, folder and machine, and how many tabs (the
+/// shown container's and each tab-group's) and tab-groups it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceEntry {
+    pub id: String,
+    pub name: String,
+    pub folder: String,
+    pub machine: Option<String>,
+    pub tabs: usize,
+    pub groups: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default)]
@@ -216,6 +229,18 @@ impl Document {
         self.spaces.iter().map(|s| Brief { id: qualify(&s.id, machine), name: s.name.clone(), folder: s.folder.clone() }).collect()
     }
 
+    /// Every space a document holds, as the start screen's list needs them.
+    pub fn entries(&self, machine: Option<&str>) -> Vec<SpaceEntry> {
+        self.spaces.iter().map(|s| SpaceEntry {
+            id: qualify(&s.id, machine),
+            name: s.name.clone(),
+            folder: s.folder.clone(),
+            machine: machine.map(str::to_owned),
+            tabs: s.tabs.len() + s.groups.iter().map(|g| g.tabs.len()).sum::<usize>(),
+            groups: s.groups.len(),
+        }).collect()
+    }
+
     /// Whether a document holds this id: a space, tab or tab-group (as given,
     /// qualified or local), or a node inside one of its tabs.
     pub fn holds(&self, machine: Option<&str>, id: &str) -> bool {
@@ -256,6 +281,13 @@ impl Document {
 }
 
 impl View {
+    /// A view that makes `space` (qualified, as the model spells it) the
+    /// active one when a document loads: what the start screen's first
+    /// checked workspace asks for.
+    pub fn with_active(space: &str) -> Self {
+        Self { active: Some(space.to_owned()), ..Default::default() }
+    }
+
     pub fn capture(model: &Model) -> Self {
         Self {
             active: model.active.clone(),
@@ -677,5 +709,34 @@ mod tests {
         doc.replace(&mut remote, Some("mac"), &Hosted::All);
         let written = Document::capture(&remote, Some("mac"), &Hosted::All, None);
         assert!(written.holds(Some("mac"), "mac/s1") && written.holds(Some("mac"), "s1"));
+    }
+
+    #[test]
+    fn entries_list_what_the_start_screen_shows() {
+        use serde_json::json;
+        let doc: Document = serde_json::from_value(json!({ "spaces": [
+            { "id": "s1", "name": "one", "folder": "/one", "tabs": [{"id":"t1"},{"id":"t2"}], "groups": [{"id":"g1","name":"backend","tabs":[{"id":"t3"}]}] },
+            { "id": "s2", "name": "two", "folder": "/two" },
+        ] })).unwrap();
+        assert_eq!(doc.entries(None), vec![
+            SpaceEntry { id: "s1".into(), name: "one".into(), folder: "/one".into(), machine: None, tabs: 3, groups: 1 },
+            SpaceEntry { id: "s2".into(), name: "two".into(), folder: "/two".into(), machine: None, tabs: 0, groups: 0 },
+        ]);
+        let remote = doc.entries(Some("mac"));
+        assert_eq!(remote.first().unwrap().id, "mac/s1");
+        assert_eq!(remote.first().unwrap().machine.as_deref(), Some("mac"));
+    }
+
+    #[test]
+    fn a_view_makes_one_space_active_when_a_document_loads() {
+        let doc = Document::capture(&two_space_model(), None, &Hosted::All, None);
+        let mut model = Model::default();
+        doc.replace(&mut model, None, &Hosted::All);
+        assert_eq!(model.active.as_deref(), Some("s1"), "the first space is active by default");
+        View::with_active("s2").apply(&mut model);
+        assert_eq!(model.active.as_deref(), Some("s2"));
+        // An id this window doesn't hold falls back to the first space.
+        View::with_active("nope").apply(&mut model);
+        assert_eq!(model.active.as_deref(), Some("s1"));
     }
 }

@@ -537,7 +537,7 @@ pub struct AppWindow {
     /// document, out of the model (and out of this window).
     hosted: crate::mirror::Hosted,
     /// This window's id (`place.rs`): its files live under `windows/<id>/`.
-    window_id: String,
+    pub(crate) window_id: String,
     /// Terminal views by block id (panes and chrome terminal blocks).
     terms: HashMap<String, Term>,
     /// Mod copies by slot (block id, `<stack>#header`, or `overlay:<id>`).
@@ -646,27 +646,36 @@ pub struct AppWindow {
     _visibility: Option<Subscription>,
 }
 
+impl Drop for AppWindow {
+    fn drop(&mut self) {
+        // Whatever took this window down, it takes no more requests.
+        crate::registry::unregister(&self.window_id);
+    }
+}
+
 impl AppWindow {
-    pub fn new(core: Arc<Core>, requests: async_channel::Receiver<Request>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Arc<Core>, launch: crate::Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let file_events = crate::files::watch(&mods::app_dir(), #[cfg(test)] cx.background_executor().clone());
-        Self::with_file_events(core, requests, file_events, window, cx)
+        Self::with_file_events(core, launch, file_events, window, cx)
     }
 
-    fn with_file_events(core: Arc<Core>, requests: async_channel::Receiver<Request>, file_events: Option<crate::files::FileEvents>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn with_file_events(core: Arc<Core>, launch: crate::Launch, file_events: Option<crate::files::FileEvents>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
         if let (Some(runtime), Some(events)) = (&runtime, &file_events) {
             runtime.set_source_revision_provider(events.revision_provider());
         }
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let window_id = crate::place::window_id();
+        let window_id = launch.window_id;
         let _ = std::fs::create_dir_all(file(&format!("windows/{window_id}")));
-        let hosted = std::fs::read_to_string(file(&format!("windows/{window_id}/hosted.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        // This window's view; the legacy global view.json until it has one.
-        let initial_view = std::fs::read_to_string(file(&format!("windows/{window_id}/view.json")))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .or_else(|| std::fs::read_to_string(file("view.json")).ok().and_then(|s| serde_json::from_str(&s).ok()));
+        // This window's own request channel: the registry routes control and
+        // mod requests to it. The start screen's choices come with the launch;
+        // nothing is read back from disk (a fresh window is a fresh start).
+        let (requests_tx, requests) = async_channel::unbounded();
+        crate::registry::register(window_id.clone(), requests_tx.clone());
+        if let Some((name, args)) = launch.start_command {
+            let _ = requests_tx.try_send(Request::Run { name, args });
+        }
         let mut w = AppWindow {
             core,
             runtime,
@@ -692,7 +701,7 @@ impl AppWindow {
             divider_hover_epoch: 0,
             divider_window_hovered: true,
             model: Model::default(),
-            hosted,
+            hosted: launch.hosted,
             window_id,
             terms: HashMap::new(),
             copies: HashMap::new(),
@@ -744,7 +753,7 @@ impl AppWindow {
                 local.connection(true, None, None);
                 [(String::new(), local)].into()
             },
-            initial_view,
+            initial_view: launch.view,
             written_hosted: String::new(),
             pointer: Point::default(),
             drag_from: None,
@@ -775,7 +784,7 @@ impl AppWindow {
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
-            if let Some(t) = crate::place::changed(window, cx) {
+            if let Some(t) = crate::place::changed(window, cx, &this.window_id) {
                 this.place_write = Some(t);
             }
         }));
@@ -797,8 +806,8 @@ impl AppWindow {
             let _ = closing.update(cx, |this, cx| {
                 this.drain_documents(window, cx);
                 this.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
+                crate::place::save(window, cx, &this.window_id);
             });
-            crate::place::save(window, cx);
             true
         });
         settings::install_themes();
@@ -5133,7 +5142,12 @@ impl AppWindow {
         if active != self.window_active {
             self.window_active = active;
             if active {
+                // The registry routes `herdr-custom do` and mods' requests to
+                // the most-recently-focused window; publish so the snapshot
+                // mods read is this window's, matching where they land.
+                crate::registry::focus(&self.window_id);
                 self.sync(window, cx);
+                self.publish(cx);
             } else {
                 self.looked.clear();
             }
@@ -6895,7 +6909,7 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn wsl_reconnect_wait_shows_status_after_three_failures_and_caps_backoff() {
         use std::time::Duration;
@@ -7508,19 +7522,16 @@ mod tests {
         assert_eq!(restored.terminal_menu.as_deref(), Some("personal-menu"));
     }
 
-    /// Runs `window::tests::<name>` alone in a test process of its own, on a
-    /// fresh app home: a window takes process-wide things (the app home, the
-    /// mods' request channel) that tests beside it would otherwise share.
-    fn in_own_process(name: &str) {
-        in_own_process_with(name, &[]);
-    }
-
-    fn in_own_process_with(name: &str, env: &[(&str, &str)]) {
+    /// Runs `<path>` alone in a test process of its own, on a fresh app home:
+    /// a window takes process-wide things (the app home, the window registry)
+    /// that tests beside it would otherwise share.
+    pub(crate) fn in_own_process_at(path: &str, env: &[(&str, &str)]) {
+        let name = path.rsplit("::").next().unwrap_or(path);
         let home = crate::test_tmp().join(format!("herdr-window-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("window::tests::{name}"), "--nocapture", "--test-threads=1"])
-            .env("HERDR_APP_HOME", &home)
+            .args(["--exact", path, "--nocapture", "--test-threads=1"])
+            .env("HERDR_CUSTOM_HOME", &home)
             .env("HERDR_TEST_WINDOW", name)
             .envs(env.iter().copied())
             .output()
@@ -7528,6 +7539,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    fn in_own_process(name: &str) {
+        in_own_process_at(&format!("window::tests::{name}"), &[]);
+    }
+
+    fn in_own_process_with(name: &str, env: &[(&str, &str)]) {
+        in_own_process_at(&format!("window::tests::{name}"), env);
     }
 
     #[cfg(unix)]
@@ -7554,12 +7573,11 @@ mod tests {
         std::env::var("HERDR_TEST_WINDOW").as_deref() == Ok(name)
     }
 
-    /// The window on a core that's never there (`hc::offline`), showing
-    /// `layout` with `mod_name` (its `main.js`) in the home, past the first-run
-    /// welcome (it lists machines through the core). No other mods: the
-    /// shipped ones run programs on threads of their own, which the test
-    /// executor refuses.
-    fn open_window<'a>(cx: &'a mut gpui::TestAppContext, mod_name: &str, main_js: &str, layout: serde_json::Value) -> (gpui::Entity<super::AppWindow>, &'a mut gpui::VisualTestContext) {
+    /// The home the test windows open in: `layout` with `mod_name` (its
+    /// `main.js`), past the first-run welcome (it lists machines through the
+    /// core). No other mods: the shipped ones run programs on threads of their
+    /// own, which the test executor refuses.
+    fn prepare_test_home(cx: &mut gpui::TestAppContext, mod_name: &str, main_js: &str, layout: serde_json::Value) {
         use serde_json::json;
         let home = crate::mods::app_dir();
         crate::mods::write_workspace().unwrap();
@@ -7570,12 +7588,57 @@ mod tests {
         std::fs::create_dir_all(home.join("layouts")).unwrap();
         std::fs::write(home.join("layouts/test.json"), layout.to_string()).unwrap();
         cx.update(crate::mods::init);
-        let requests = crate::mods::install_policy();
+        crate::mods::install_policy();
         crate::mods::set_shared("layout".into(), json!("test"));
         crate::mods::set_shared("frame.welcomed".into(), json!("test"));
-        let (view, cx) = cx.add_window_view(|window, cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx));
+    }
+
+    fn launch(hosted: crate::mirror::Hosted) -> crate::Launch {
+        crate::Launch { window_id: crate::place::new_window_id(), hosted, view: None, start_command: None }
+    }
+
+    /// The window on a core that's never there (`hc::offline`), hosting every
+    /// space of `layout`'s document.
+    fn open_window<'a>(cx: &'a mut gpui::TestAppContext, mod_name: &str, main_js: &str, layout: serde_json::Value) -> (gpui::Entity<super::AppWindow>, &'a mut gpui::VisualTestContext) {
+        prepare_test_home(cx, mod_name, main_js, layout);
+        let home = crate::mods::app_dir();
+        let (view, cx) = cx.add_window_view(|window, cx| super::AppWindow::with_file_events(crate::hc::offline(), launch(crate::mirror::Hosted::All), Some(crate::files::FileEvents::for_test(home.clone())), window, cx));
         assert_eq!(view.update(cx, |this, _| this.layout_name.clone()), "test");
         (view, cx)
+    }
+
+    #[test]
+    fn two_windows_in_one_process() {
+        in_own_process("two_windows_coexist_in_one_process");
+    }
+
+    /// Two `AppWindow`s of one process: their own ids, hosted sets and
+    /// documents, each with its own `ShellRuntime`.
+    #[gpui::test]
+    fn two_windows_coexist_in_one_process(cx: &mut gpui::TestAppContext) {
+        use crate::{mirror::{Document, Hosted}, model::{Model, Tab}};
+        if !running_alone("two_windows_coexist_in_one_process") { return; }
+        prepare_test_home(cx, "unused", "", serde_json::json!({"id":"test","type":"row","children":[]}));
+        let (first, cx) = cx.add_window_view(|window, cx| super::AppWindow::with_file_events(crate::hc::offline(), launch(Hosted::Only(["s1".to_owned()].into())), None, window, cx));
+        let (second, cx) = cx.add_window_view(|window, cx| super::AppWindow::with_file_events(crate::hc::offline(), launch(Hosted::All), None, window, cx));
+        let mut model = Model::default();
+        model.add_space("s1", "one", "/one", Tab::new("t1", "", "p1", "a1"));
+        model.add_space("s2", "two", "/two", Tab::new("t2", "", "p2", "a2"));
+        let doc = Document::capture(&model, None, &Hosted::All, None);
+        for view in [&first, &second] {
+            view.update_in(cx, |this, _, _| {
+                let slot = this.documents.entry(String::new()).or_default();
+                slot.document = Some(doc.clone());
+                slot.available = true;
+                this.reapply_document("");
+            });
+        }
+        let mut state = |view: &gpui::Entity<super::AppWindow>| view.update(cx, |this, _| (this.window_id.clone(), this.model.spaces.iter().map(|s| s.id.clone()).collect::<Vec<_>>()));
+        let (first_id, first_spaces) = state(&first);
+        let (second_id, second_spaces) = state(&second);
+        assert_ne!(first_id, second_id, "each window has its own id");
+        assert_eq!(first_spaces, ["s1"], "the first window hosts only what it was launched with");
+        assert_eq!(second_spaces, ["s1", "s2"], "Hosted::All hosts everything the document holds");
     }
 
     #[test]
