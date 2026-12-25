@@ -606,7 +606,7 @@ test("add workspace offers the spaces a loaded document holds that aren't hosted
 });
 
 test("rollup picks the most urgent agent status in a container", () => {
-  const rollup = new Function(`${source}; return rollup;`)();
+  const rollup = new Function("View", `${source}; return rollup;`)(class {});
   expect(rollup([])).toBeNull();
   expect(rollup(undefined)).toBeNull();
   expect(rollup([{ id: "t1" }, { status: "idle" }])).toBe("idle");

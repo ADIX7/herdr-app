@@ -1,5 +1,11 @@
 # Herdr changelog
 
+## [Unreleased]
+
+### Fixed
+- **Restarting Herdr no longer pulls unhosted workspaces back into the window.** Terminals of a workspace a window doesn't host stay out of sight until you open it, instead of reappearing as nameless tabs and growing the saved document without bound.
+- **Starting a second Herdr window no longer deletes the first window's saved files.** The view and hosting files under `windows/<id>/` (listed in the agent guide) are only pruned by the Herdr that created them.
+
 ## [0.1.21] - 2026-12-08
 
 ### New

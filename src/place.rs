@@ -135,18 +135,34 @@ pub fn new_window_id() -> String {
     format!("w{:016x}{:016x}", random(), random())
 }
 
-/// Deletes the files of window ids no window of this process holds: the
-/// `windows/<id>/` folders and `window-<id>.json` places past launches leave
-/// behind. `keep` holds the current ids; the legacy `window.json` stays.
-pub fn prune_stale(keep: &[&str]) {
-    prune_in(&crate::mods::app_dir(), keep)
+/// The window ids this process has minted. Pruning may only delete the files
+/// of an id this process minted and no longer holds: another process's window
+/// is live, and its `windows/<id>/` files are documented state (they ship in
+/// `defaults/AGENTS.md`).
+static MINTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Records a freshly minted window id so a later prune knows the files belong
+/// to this process.
+pub fn mint_window(window_id: &str) {
+    let Ok(mut minted) = MINTED.lock() else { return };
+    if !minted.iter().any(|id| id == window_id) { minted.push(window_id.to_owned()); }
 }
 
-fn prune_in(home: &std::path::Path, keep: &[&str]) {
+/// Deletes the files of window ids no window of this process holds and this
+/// process minted: the `windows/<id>/` folders and `window-<id>.json` places
+/// past launches of this process leave behind. `keep` holds the current ids;
+/// an id this process never minted belongs to another (possibly still running)
+/// process and is left alone. The legacy `window.json` stays.
+pub fn prune_stale(keep: &[&str]) {
+    let minted = MINTED.lock().map(|minted| minted.clone()).unwrap_or_default();
+    prune_in(&crate::mods::app_dir(), keep, &minted)
+}
+
+fn prune_in(home: &std::path::Path, keep: &[&str], minted: &[String]) {
     if let Ok(entries) = std::fs::read_dir(home.join("windows")) {
         for entry in entries.flatten() {
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            if keep.contains(&id.as_str()) || !entry.path().is_dir() { continue; }
+            if keep.contains(&id.as_str()) || !minted.iter().any(|m| m == &id) || !entry.path().is_dir() { continue; }
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -154,7 +170,7 @@ fn prune_in(home: &std::path::Path, keep: &[&str]) {
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
             let Some(id) = name.strip_prefix("window-").and_then(|id| id.strip_suffix(".json")) else { continue };
-            if keep.contains(&id) || !entry.path().is_file() { continue; }
+            if keep.contains(&id) || !minted.iter().any(|m| m == id) || !entry.path().is_file() { continue; }
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -185,23 +201,31 @@ mod tests {
     use super::*;
 
     /// Past launches leave `windows/<id>/` and `window-<id>.json` behind:
-    /// pruning keeps the kept ids and the legacy file, drops the rest.
+    /// pruning keeps the kept ids and the legacy file, drops the rest — but
+    /// only ids this process minted; another process's window is live and its
+    /// files stay.
     #[test]
     fn prune_stale_drops_past_launch_files_and_keeps_the_rest() {
         let home = std::env::temp_dir().join(format!("herdr-place-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("windows/keep")).unwrap();
         std::fs::create_dir_all(home.join("windows/old")).unwrap();
+        std::fs::create_dir_all(home.join("windows/other")).unwrap();
+        std::fs::write(home.join("windows/other/view.json"), "{}").unwrap();
         std::fs::write(home.join("windows/keep/view.json"), "{}").unwrap();
         std::fs::write(home.join("window-keep.json"), "{}").unwrap();
         std::fs::write(home.join("window-old.json"), "{}").unwrap();
+        std::fs::write(home.join("window-other.json"), "{}").unwrap();
         std::fs::write(home.join("window.json"), "{}").unwrap();
-        prune_in(&home, &["keep"]);
+        let minted = vec!["old".to_string()];
+        prune_in(&home, &["keep"], &minted);
         assert!(home.join("windows/keep/view.json").is_file(), "the kept window's files stay");
         assert!(home.join("window-keep.json").is_file());
         assert!(home.join("window.json").is_file(), "the legacy place stays");
         assert!(!home.join("windows/old").exists(), "a past launch's folder goes");
         assert!(!home.join("window-old.json").exists(), "a past launch's place goes");
+        assert!(home.join("windows/other/view.json").is_file(), "another process's window folder stays");
+        assert!(home.join("window-other.json").is_file(), "another process's place stays");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

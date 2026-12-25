@@ -671,10 +671,11 @@ impl AppWindow {
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let window_id = launch.window_id;
         // Every launch mints a fresh id and leaves `windows/<id>/` and
-        // `window-<id>.json` behind; prune the ids this process no longer
-        // holds (the current window's and the legacy `window.json` stay).
+        // `window-<id>.json` behind; prune the ids this process minted and no
+        // longer holds. Another process's window is live: its files stay.
         let registered = crate::registry::ids();
         let keep: Vec<&str> = registered.iter().map(String::as_str).chain(std::iter::once(window_id.as_str())).collect();
+        crate::place::mint_window(&window_id);
         crate::place::prune_stale(&keep);
         let _ = std::fs::create_dir_all(file(&format!("windows/{window_id}")));
         // This window's own request channel: the registry routes control and
@@ -2814,8 +2815,14 @@ impl AppWindow {
             }
             let Some(space) = record.pointer("/labels/herdr.space").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue; };
             let tab = record.pointer("/labels/herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let space = crate::mirror::qualify(space, machine);
+            // A space this window doesn't host stays out of the model: adopting
+            // its terminals would put the space back, and every flush would then
+            // carry it twice (the document's copy plus the model's). Its terminals
+            // keep running; space.attach brings the space and them back.
+            if !self.hosted.hosts(&space) { continue; }
             orphans.entry(key.to_owned()).or_default().push((
-                addr.clone(), crate::mirror::qualify(space, machine), tab.map(|t| crate::mirror::qualify(t, machine)),
+                addr.clone(), space, tab.map(|t| crate::mirror::qualify(t, machine)),
             ));
         }
         for (machine, orphans) in orphans {
@@ -2857,7 +2864,7 @@ impl AppWindow {
                 let on = (!machine.is_empty()).then_some(machine.as_str());
                 if generation != this.core_generation || this.draining || this.require_document(on).is_err() { return; }
                 let verified = checked.into_iter().filter_map(|((addr, space, tab), ready)| {
-                    (ready && this.model.pane_of(&addr).is_none()
+                    (ready && this.model.pane_of(&addr).is_none() && this.hosted.hosts(&space)
                         && this.live.get(&addr).is_some_and(|r| !this.launch_pending(r) && adoptable(r, &space, tab.as_deref(), on)))
                         .then_some((addr, space, tab))
                 }).collect::<Vec<_>>();
@@ -9430,6 +9437,65 @@ export default class extends View {
             let made = launch.space.clone();
             assert!(this.commit_launch(launch, "a3", "/three".into(), true).is_ok());
             assert!(this.hosted.hosts(&made), "space.new hosts what it makes");
+        });
+    }
+
+    #[test]
+    fn unhosted_terminals_stay_out_in_their_own_process() {
+        in_own_process("unhosted_terminals_stay_out");
+    }
+
+    /// A window hosting only part of the workspaces never adopts another
+    /// workspace's live terminals: adopting would put that space back into the
+    /// model, and every flush would then carry it twice (the document's copy
+    /// plus the model's). Its terminals keep running; space.attach brings the
+    /// space and them back. A hosted space's terminal outside the model is
+    /// still adopted.
+    #[gpui::test]
+    fn unhosted_terminals_stay_out(cx: &mut gpui::TestAppContext) {
+        use crate::{mirror::{Document, Hosted}, model::{Model, Tab}};
+        use serde_json::json;
+        if !running_alone("unhosted_terminals_stay_out") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"test","type":"row","children":[]}));
+        let core = crate::hc::with_test_rpc(|request| match request["method"].as_str() {
+            Some("terminal.get") => {
+                let terminal = request.pointer("/params/terminal").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let labels = if terminal == "tb" { json!({"herdr.space":"s2","herdr.tab":"b"}) } else { json!({"herdr.space":"s1","herdr.tab":"a"}) };
+                Some(Ok(json!({"state":"live","labels":labels})))
+            }
+            Some("doc.get") => Some(Ok(json!({"value":null,"version":0}))),
+            Some("doc.set") => Some(Ok(json!({"version":1}))),
+            _ => Some(Ok(json!({}))),
+        });
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            let mut model = Model::default();
+            model.add_space("s1", "one", "/one", Tab::new("a", "", "pa", "ta"));
+            model.add_space("s2", "two", "/two", Tab::new("b", "", "pb", "tb"));
+            let doc = Document::capture(&model, None, &Hosted::All, None);
+            let slot = this.documents.entry(String::new()).or_default();
+            slot.document = Some(doc);
+            slot.available = true;
+            slot.connected = true;
+            this.hosted = Hosted::Only(["s1".to_owned()].into());
+            this.reapply_document("");
+            // s2's terminal is live in the core, out of this window's model.
+            this.live.insert("tb".into(), json!({"state":"live","labels":{"herdr.space":"s2","herdr.tab":"b"}}));
+            this.reconcile(window, cx);
+            assert!(!this.checking_adoptions.contains(""), "an unhosted space's terminal is not adopted");
+            // A hosted space's terminal outside the model is still adopted.
+            this.live.insert("tx".into(), json!({"state":"live","labels":{"herdr.space":"s1","herdr.tab":"a"}}));
+            this.reconcile(window, cx);
+            assert!(this.checking_adoptions.contains(""), "a hosted space's terminal is adopted");
+        });
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            let spaces: Vec<&str> = this.model.spaces.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(spaces, ["s1"], "the unhosted space stayed out of the model");
+            assert!(this.model.pane_of("tx").is_some(), "the hosted space's terminal was adopted");
+            let doc = Document::capture(&this.model, None, &this.hosted, this.documents.get("").unwrap().document.as_ref());
+            let spaces = serde_json::to_value(&doc).unwrap()["spaces"].as_array().cloned().unwrap_or_default();
+            assert_eq!(spaces.iter().filter(|s| s["id"] == "s2").count(), 1, "the unhosted space is carried once");
         });
     }
 
