@@ -453,13 +453,15 @@ mod tests {
     fn a_legacy_document_without_groups_loads_with_none_selected() {
         let text = serde_json::json!({"spaces":[{"id":"s","name":"work","folder":"/w","tabs":[{"id":"t","name":"","root":
             {"id":"t","type":"row","children":[{"id":"p","type":"block","content":{"terminal":"t1"}}]}}]}]});
-        let doc: Document = serde_json::from_value(text).unwrap();
+        let doc: Document = serde_json::from_value(text.clone()).unwrap();
         let mut m = Model::default();
         doc.replace(&mut m, None);
         assert!(m.space("s").unwrap().groups.is_empty());
         assert_eq!(m.space("s").unwrap().active_tab_group, None);
         assert_eq!(m.active_tab().map(|t| t.id.as_str()), Some("t"));
-        assert!(!serde_json::to_string(&Document::capture(&m, None)).unwrap().contains("\"groups\":[]"), "empty groups stay out of the document");
+        // The whole document round-trips unchanged: no `groups` key is
+        // invented for a document that never had one.
+        assert_eq!(serde_json::to_value(Document::capture(&m, None)).unwrap(), text);
     }
 
     #[test]

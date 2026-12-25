@@ -270,12 +270,16 @@ impl Space {
         }
     }
 
-    /// Shows the next non-empty container after `after` (0 = top-level,
-    /// `i + 1` = group `i`), wrapping; nothing when all are empty.
-    fn fallback_to_next_container(&mut self, after: usize) {
+    /// Shows the first non-empty container starting at `start` (0 = top-level,
+    /// `i + 1` = group `i`), wrapping through every container; nothing when
+    /// all are empty. Callers pass a just-emptied container, which is probed
+    /// first and skipped as empty, or, after a group is removed, `gi + 1`:
+    /// the container that shifted into the vacated slot, or `count` when the
+    /// last group went, which wraps to top-level.
+    fn fallback_to_next_container(&mut self, start: usize) {
         let count = 1 + self.groups.len();
-        for k in 1..count {
-            let next = (after + k) % count;
+        for k in 0..count {
+            let next = (start + k) % count;
             let container = if next == 0 { None } else { Some(next - 1) };
             if !self.container_tabs(container).is_empty() {
                 self.active_tab_group = container.map(|i| self.groups[i].id.clone());
@@ -767,7 +771,16 @@ impl Model {
             return (addrs, true);
         }
         if was_shown {
-            self.spaces[pi].fallback_to_next_container(gi + 1);
+            let p = &mut self.spaces[pi];
+            // The deleted group must not stay selected; probe from the
+            // container that shifted into its slot (wrapping to top-level
+            // when it was the last group).
+            p.active_tab_group = None;
+            if p.groups.is_empty() {
+                p.fix_container_active(None);
+            } else {
+                p.fallback_to_next_container(gi + 1);
+            }
         }
         (addrs, false)
     }
@@ -1609,6 +1622,152 @@ mod tests {
         assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c2"), "top-level active is untouched");
         m.select_tab("c4");
         assert_eq!(m.tab("c4").unwrap().settled, None);
+    }
+
+    /// One space: top-level c1, c2 (active c2) and groups g1 (c3, c4) and
+    /// g2 (c5, c6), each group's last tab active. Shown: g2, from the last add.
+    fn two_group_model() -> Model {
+        let mut m = Model::default();
+        m.add_space("s1", "api", "/src", Tab::new("c1", "", "x1", "t1"));
+        m.add_tab("s1", Tab::new("c2", "", "x2", "t2"));
+        assert!(m.add_tab_group("s1", "g1", "first"));
+        assert!(m.add_tab_in("s1", Tab::new("c3", "", "x3", "t3"), Some("g1")));
+        assert!(m.add_tab_in("s1", Tab::new("c4", "", "x4", "t4"), Some("g1")));
+        assert!(m.add_tab_group("s1", "g2", "second"));
+        assert!(m.add_tab_in("s1", Tab::new("c5", "", "x5", "t5"), Some("g2")));
+        assert!(m.add_tab_in("s1", Tab::new("c6", "", "x6", "t6"), Some("g2")));
+        m
+    }
+
+    #[test]
+    fn removing_the_only_shown_group_selects_the_top_level() {
+        let mut m = grouped_model();
+        assert_eq!(m.space("s1").unwrap().active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(m.remove_tab_group("g1"), (vec!["t3".to_owned(), "t4".to_owned()], false));
+        let p = m.space("s1").unwrap();
+        assert!(p.groups.is_empty());
+        assert_eq!(p.active_tab_group, None, "the deleted group must not stay selected");
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+    }
+
+    #[test]
+    fn removing_the_first_of_two_shown_groups_selects_the_second() {
+        let mut m = two_group_model();
+        assert!(m.select_group("g1"));
+        assert_eq!(m.remove_tab_group("g1"), (vec!["t3".to_owned(), "t4".to_owned()], false));
+        let p = m.space("s1").unwrap();
+        assert_eq!(p.active_tab_group.as_deref(), Some("g2"), "the group that shifted into the vacated slot");
+        assert_eq!(shown_ids(&m, "s1"), ["c5", "c6"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c6"));
+    }
+
+    #[test]
+    fn removing_the_last_of_two_shown_groups_wraps_to_the_top_level() {
+        let mut m = two_group_model();
+        assert!(m.select_group("g2"));
+        assert_eq!(m.remove_tab_group("g2"), (vec!["t5".to_owned(), "t6".to_owned()], false));
+        let p = m.space("s1").unwrap();
+        assert_eq!(p.active_tab_group, None, "wrapping goes to top-level, not the previous group");
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+    }
+
+    #[test]
+    fn removing_a_shown_group_skips_empty_containers_and_wraps_to_a_previous_group() {
+        // The next group is empty: the fallback wraps to top-level.
+        let mut m = Model::default();
+        m.add_space("s1", "api", "/src", Tab::new("c1", "", "x1", "t1"));
+        m.add_tab("s1", Tab::new("c2", "", "x2", "t2"));
+        assert!(m.add_tab_group("s1", "g1", "first"));
+        assert!(m.add_tab_in("s1", Tab::new("c3", "", "x3", "t3"), Some("g1")));
+        assert!(m.add_tab_group("s1", "g2", "empty"));
+        assert!(m.select_group("g1"));
+        assert_eq!(m.remove_tab_group("g1"), (vec!["t3".to_owned()], false));
+        assert_eq!(m.space("s1").unwrap().active_tab_group, None);
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+        // Top-level is empty and the last group goes: the previous group is
+        // the only container left with a tab.
+        let mut m = Model::default();
+        m.add_space("s1", "api", "/src", Tab::new("c1", "", "x1", "t1"));
+        assert!(m.add_tab_group("s1", "g1", "first"));
+        assert!(m.add_tab_in("s1", Tab::new("c3", "", "x3", "t3"), Some("g1")));
+        assert!(m.add_tab_group("s1", "g2", "last"));
+        assert!(m.add_tab_in("s1", Tab::new("c5", "", "x5", "t5"), Some("g2")));
+        assert!(m.select_group("g2"));
+        assert_eq!(m.remove_tab("c1"), (vec!["t1".to_owned()], false));
+        assert_eq!(m.remove_tab_group("g2"), (vec!["t5".to_owned()], false));
+        assert_eq!(m.space("s1").unwrap().active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(shown_ids(&m, "s1"), ["c3"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c3"));
+    }
+
+    #[test]
+    fn emptying_a_non_shown_container_keeps_the_shown_container() {
+        // Emptying top-level while a group is shown leaves the group shown.
+        let mut m = grouped_model();
+        assert_eq!(m.remove_tab("c1"), (vec!["t1".to_owned()], false));
+        assert_eq!(m.remove_tab("c2"), (vec!["t2".to_owned()], false));
+        let p = m.space("s1").unwrap();
+        assert!(p.tabs.is_empty());
+        assert_eq!(p.active, None);
+        assert_eq!(p.active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(shown_ids(&m, "s1"), ["c3", "c4"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c4"));
+        // Removing a group's active tab while the workspace is shown falls
+        // back inside the group, without showing it.
+        let mut m = grouped_model();
+        assert!(m.select_workspace("s1"));
+        assert_eq!(m.remove_tab("c4"), (vec!["t4".to_owned()], false));
+        let p = m.space("s1").unwrap();
+        assert_eq!(p.active_tab_group, None);
+        assert_eq!(p.group("g1").unwrap().active.as_deref(), Some("c3"));
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+    }
+
+    #[test]
+    fn moving_the_last_tab_of_a_shown_container_falls_back() {
+        // Moving a group's last tab to top-level shows top-level.
+        let mut m = grouped_model();
+        assert!(m.move_tab_to("c3", 9, Some("")));
+        assert!(m.move_tab_to("c4", 9, Some("")));
+        let p = m.space("s1").unwrap();
+        assert_eq!(p.active_tab_group, None);
+        assert_eq!(shown_ids(&m, "s1"), ["c1", "c2", "c3", "c4"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
+        assert!(p.group("g1").unwrap().tabs.is_empty());
+        assert_eq!(p.group("g1").unwrap().active, None);
+        // Moving top-level's last tab into a group shows that group.
+        let mut m = grouped_model();
+        assert!(m.select_workspace("s1"));
+        assert!(m.move_tab_to("c1", 9, Some("g1")));
+        assert!(m.move_tab_to("c2", 9, Some("g1")));
+        let p = m.space("s1").unwrap();
+        assert_eq!(p.active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(shown_ids(&m, "s1"), ["c3", "c4", "c1", "c2"]);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c4"));
+        assert!(p.tabs.is_empty());
+        assert_eq!(p.active, None);
+    }
+
+    #[test]
+    fn settling_a_tab_in_a_non_shown_container_keeps_the_shown_tab() {
+        // The top-level active tab settles while a group is shown.
+        let mut m = grouped_model();
+        assert!(m.settle("c2", 9));
+        assert_eq!(m.tab("c2").unwrap().settled, Some(9));
+        assert_eq!(m.space("s1").unwrap().active.as_deref(), Some("c2"));
+        assert_eq!(m.space("s1").unwrap().active_tab_group.as_deref(), Some("g1"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c4"));
+        // The group's active tab settles while the workspace is shown.
+        assert!(m.select_workspace("s1"));
+        assert!(m.settle("c4", 10));
+        assert_eq!(m.tab("c4").unwrap().settled, Some(10));
+        assert_eq!(m.tab_group("g1").unwrap().active.as_deref(), Some("c4"));
+        assert_eq!(m.space("s1").unwrap().active_tab_group, None);
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c2"));
     }
 
     #[test]
